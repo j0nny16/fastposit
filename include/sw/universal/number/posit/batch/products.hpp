@@ -342,6 +342,32 @@ namespace sw { namespace universal { namespace posit_batch {
 		}
 	}
 
+	/// out(i, j) = encodings[i * stride + j] for i < rows, j < columns
+	template<typename Posit>
+	POSIT_AVX2 inline void write_block(const Posit* encodings, std::size_t stride, std::size_t rows, std::size_t columns, const destination<Posit>& out) noexcept {
+		constexpr unsigned nbits = sizeof(Posit) * 8u;
+		const std::ptrdiff_t* const row = out.row;
+		if (out.column == 1) {
+			for (std::size_t i = 0; i < rows; ++i) std::memcpy(static_cast<void*>(out.data + row[i]), encodings + i * stride, columns * sizeof(Posit));
+			return;
+		}
+		// neighbouring rows, such as the pixels of an image, go out column by column
+		std::size_t i = 0;
+		for (; i + 8 <= rows; i += 8) {
+			bool neighbors = true;
+			for (std::size_t r = 1; r < 8; ++r) neighbors = neighbors && row[i + r] == row[i] + std::ptrdiff_t(r);
+			if (!neighbors) break;
+			std::size_t j = 0;
+			for (; j + 8 <= columns; j += 8) {
+				const void* from[8];
+				for (std::size_t r = 0; r < 8; ++r) from[r] = encodings + (i + r) * stride + j;
+				transpose_eight<nbits>(from, out.data + row[i] + std::ptrdiff_t(j) * out.column, out.column);
+			}
+			for (; j < columns; ++j) for (std::size_t r = 0; r < 8; ++r) out.data[row[i] + std::ptrdiff_t(j) * out.column + std::ptrdiff_t(r)] = encodings[(i + r) * stride + j];
+		}
+		for (; i < rows; ++i) for (std::size_t j = 0; j < columns; ++j) out.data[row[i] + std::ptrdiff_t(j) * out.column] = encodings[i * stride + j];
+	}
+
 	/// The encodings of n exact sums, eight at a time, n rounded up to a multiple of 8
 	template<unsigned nbits, unsigned es, typename Real>
 	POSIT_AVX2 inline void encode_row(const Real* s, std::size_t n, void* encodings) noexcept {
@@ -416,33 +442,11 @@ namespace sw { namespace universal { namespace posit_batch {
 					}
 				}
 			}
-			write(rows, columns, out, first_row);
+			write_block(encodings_.data(), stride_, rows, columns, destination<Posit>{ out.data, out.row + first_row, out.column });
 			if (count != nullptr) { count->entries += rows * columns; count->compensated += settled; }
 		}
 
 	private:
-		POSIT_AVX2 void write(std::size_t rows, std::size_t columns, const destination<Posit>& out, std::size_t first_row) const noexcept {
-			const std::ptrdiff_t* const row = out.row + first_row;
-			if (out.column == 1) {
-				for (std::size_t i = 0; i < rows; ++i) std::memcpy(static_cast<void*>(out.data + row[i]), encodings_.data() + i * stride_, columns * sizeof(Posit));
-				return;
-			}
-			// neighbouring rows, such as the pixels of an image, go out column by column
-			std::size_t i = 0;
-			for (; i + 8 <= rows; i += 8) {
-				bool neighbors = true;
-				for (std::size_t r = 1; r < 8; ++r) neighbors = neighbors && row[i + r] == row[i] + std::ptrdiff_t(r);
-				if (!neighbors) break;
-				std::size_t j = 0;
-				for (; j + 8 <= columns; j += 8) {
-					const void* from[8];
-					for (std::size_t r = 0; r < 8; ++r) from[r] = encodings_.data() + (i + r) * stride_ + j;
-					transpose_eight<nbits>(from, out.data + row[i] + std::ptrdiff_t(j) * out.column, out.column);
-				}
-				for (; j < columns; ++j) for (std::size_t r = 0; r < 8; ++r) out.data[row[i] + std::ptrdiff_t(j) * out.column + std::ptrdiff_t(r)] = encodings_[(i + r) * stride_ + j];
-			}
-			for (; i < rows; ++i) for (std::size_t j = 0; j < columns; ++j) out.data[row[i] + std::ptrdiff_t(j) * out.column] = encodings_[i * stride_ + j];
-		}
 		std::size_t stride_;
 		buffer<Posit> encodings_;
 		buffer<std::uint8_t> open_;

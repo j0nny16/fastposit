@@ -7,6 +7,7 @@
 // This file is part of the universal numbers project, which is released under an MIT Open Source license.
 #include <cstddef>
 #include <vector>
+#include <universal/number/posit/batch/integer_products.hpp>
 #include <universal/number/posit/batch/products.hpp>
 
 namespace sw { namespace universal { namespace posit_batch {
@@ -48,6 +49,14 @@ namespace sw { namespace universal { namespace posit_batch {
 				for (std::size_t i = 0; i < rows; ++i) { a_row[i] = std::ptrdiff_t(i * K); out_row[i] = std::ptrdiff_t(i * out_step); }
 				for (std::size_t k = 0; k < K; ++k) { a_column[k] = std::ptrdiff_t(k); b_column[k] = std::ptrdiff_t(k) * b.row_step; }
 				for (std::size_t j = 0; j < columns; ++j) b_row[j] = std::ptrdiff_t(j) * b.column_step;
+				if constexpr (nbits == 8u) {
+					std::vector<std::ptrdiff_t> row(rows), column(K);
+					for (std::size_t i = 0; i < rows; ++i) row[i] = std::ptrdiff_t(i) * a.row_step;
+					for (std::size_t k = 0; k < K; ++k) column[k] = std::ptrdiff_t(k) * a.column_step;
+					const std::size_t done = integer_multiply<es, bt, Posit>({ a.data, row.data(), column.data() }, range_a, rows, { b.data, b_row.data(), b_column.data() }, range_b, columns, K,
+						c, destination<Posit>{ out, out_row.data(), 1 });
+					if (done == columns) return;
+				}
 				const auto run = [&](auto real) {
 					using Real = decltype(real);
 					buffer<Real> x(rows * K);
