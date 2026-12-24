@@ -38,6 +38,7 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+#include <universal/number/posit/batch/sparse.hpp>
 #include <universal/number/posit/batch/vector_codec.hpp>
 
 namespace sw { namespace universal { namespace posit_batch {
@@ -111,9 +112,12 @@ namespace sw { namespace universal { namespace posit_batch {
 		return range;
 	}
 
-	/// whether every sum of magnitude up to reach, of multiples of unit, is a Real
+	/// whether every sum of magnitude up to reach, of multiples of unit, is a Real. Never with a NaR, which makes
+	/// reach infinite: the unit of zeros is infinite, too, and in a quire zero times NaR is zero
 	template<typename Real>
-	constexpr bool exact(double reach, double unit) noexcept { return reach * (1.0 + 1.0e-6) * double(lanes_of<Real>::unit) <= unit; }
+	constexpr bool exact(double reach, double unit) noexcept {
+		return reach < std::numeric_limits<double>::infinity() && reach * (1.0 + 1.0e-6) * double(lanes_of<Real>::unit) <= unit;
+	}
 
 	/// whether all sums c + a b of K products are exact in Real, from the ranges alone
 	template<typename Real>
@@ -689,9 +693,9 @@ namespace sw { namespace universal { namespace posit_batch {
 		static constexpr std::size_t width = panel_width<double>;
 
 		product_sums(std::size_t rows, std::size_t columns)
-			: rows_(rows), columns_(columns), stride_((columns + width - 1) / width * width), sums_(rows * stride_), weight_(stride_), packed_(block_terms * width) {
+			: rows_(rows), columns_(columns), stride_((columns + width - 1) / width * width), sums_(rows * stride_), weight_(stride_), blocks_(stride_), packed_(block_terms * width) {
 			for (std::size_t i = 0; i < rows * stride_; ++i) sums_[i] = 0.0;
-			for (std::size_t j = 0; j < stride_; ++j) weight_[j] = 0.0;
+			for (std::size_t j = 0; j < stride_; ++j) weight_[j] = blocks_[j] = 0.0;
 		}
 
 		/// s(i, j) += sum over k < K of a(i, k) b(j, k), with the ranges of a and b
@@ -701,21 +705,41 @@ namespace sw { namespace universal { namespace posit_batch {
 				for (std::size_t j = 0; j < columns_; j += width) {
 					double weight[width] = {};
 					pack<L>(b.data, b.row + j, std::min(columns_ - j, width), b.column + k0, terms, packed_.data(), weight);
-					for (std::size_t v = 0; v < width; ++v) weight_[j + v] += range_a.largest * weight[v];
+					for (std::size_t v = 0; v < width; ++v) { weight_[j + v] += range_a.largest * weight[v]; blocks_[j + v] += 1.0; }
 					multiply_panel<L>(rows_, terms, a.data, a.row, a.column + k0, packed_.data(), sums_.data() + j, stride_);
 				}
-				blocks_ += 1.0;
 			}
 			unit_ = std::min(unit_, range_a.unit * range_b.unit);
-			terms_ += double(K);
 		}
+
+		/// The same for column j alone and without zeros in b: b(k) are K numbers with the range range_b, and the rows
+		/// are lines of run neighbours: a(l * run + v, k) = x[place[k] + line[l] + v]. Reads up to 3 numbers behind a line
+		void add(std::size_t j, const double* x, const extent& range_a, const std::int32_t* place, const std::ptrdiff_t* line, std::size_t run,
+		         const double* b, const extent& range_b, std::size_t K) noexcept {
+			const std::size_t vectors = (run + L::W - 1) / L::W, lines = rows_ / run, most = patch_lines(vectors);
+			const std::size_t groups = (lines + most - 1) / most;
+			std::ptrdiff_t to[14];
+			for (std::size_t l = 0; l < 14; ++l) to[l] = std::ptrdiff_t(l * vectors * L::W);
+			double weight = 0.0;
+			for (std::size_t k = 0; k < K; ++k) weight += std::fabs(b[k]);
+			for (std::size_t g = 0; g < groups; ++g) {
+				const std::size_t first = g * lines / groups, count = (g + 1) * lines / groups - first;
+				alignas(32) double part[14 * L::W] = {};
+				const patch_function<L> kernel = patch_kernel_for<L>(count, vectors);
+				for (std::size_t k0 = 0; k0 < K; k0 += block_terms) kernel(std::min(K - k0, block_terms), b + k0, place + k0, x, line + first, part, to);
+				for (std::size_t l = 0; l < count; ++l) for (std::size_t v = 0; v < run; ++v) sums_[((first + l) * run + v) * stride_ + j] += part[l * vectors * L::W + v];
+			}
+			weight_[j] += range_a.largest * weight;
+			blocks_[j] += double((K + block_terms - 1) / block_terms) + 1.0;
+			unit_ = std::min(unit_, range_a.unit * range_b.unit);
+		}
+		/// whether the lines of the function above are short enough for its kernel
+		static constexpr bool short_lines(std::size_t run) noexcept { return run <= patch_vectors * L::W; }
 
 		POSIT_AVX2 void merge(const product_sums& other) noexcept {
 			for (std::size_t i = 0; i < rows_ * stride_; i += 4) _mm256_storeu_pd(&sums_[i], _mm256_add_pd(_mm256_loadu_pd(&sums_[i]), _mm256_loadu_pd(&other.sums_[i])));
-			for (std::size_t j = 0; j < stride_; ++j) weight_[j] += other.weight_[j];
+			for (std::size_t j = 0; j < stride_; ++j) { weight_[j] += other.weight_[j]; blocks_[j] += other.blocks_[j] + 1.0; }
 			unit_ = std::min(unit_, other.unit_);
-			terms_ += other.terms_;
-			blocks_ += other.blocks_ + 1.0;
 		}
 
 		/// settle(i, j) computes an entry that the error bound leaves open, from all its terms: see exact_sum in dot.hpp
@@ -725,7 +749,7 @@ namespace sw { namespace universal { namespace posit_batch {
 			rounding<nbits, es, bt, double> round(rows_, stride_);
 			double heaviest = 0.0;
 			for (std::size_t j = 0; j < stride_; ++j) {
-				bound[j] = error_units(terms_, blocks_) * L::unit * weight_[j];
+				bound[j] = error_units(double(block_terms), blocks_[j]) * L::unit * weight_[j];
 				raise(heaviest, weight_[j]);
 			}
 			round.run(sums_.data(), exact<double>(heaviest, unit_) ? nullptr : bound.data(), rows_, columns_, out, 0, count, settle);
@@ -735,23 +759,13 @@ namespace sw { namespace universal { namespace posit_batch {
 		std::size_t rows_, columns_, stride_;
 		buffer<double> sums_;
 		buffer<double> weight_;       // a bound for the sum of |a(i, k) b(j, k)| over all k so far
+		buffer<double> blocks_;       // how many partial sums were added to column j
 		buffer<double> packed_;
 		double unit_ = std::numeric_limits<double>::infinity();
-		double terms_ = 0.0, blocks_ = 0.0;
 	};
 
 	///////////////////////////////////////////////////////////////////
 	///   lines of neighbouring columns
-
-	// f(0) ... f(N - 1), with the index as a constant
-	template<std::size_t N, typename F>
-	constexpr void unroll_scalar(F&& f) noexcept {
-		[&]<std::size_t... i>(std::index_sequence<i...>) { (f(std::integral_constant<std::size_t, i>{}), ...); }(std::make_index_sequence<N>{});
-	}
-	template<std::size_t N, typename F>
-	POSIT_AVX2_INLINE void unroll(F&& f) noexcept {
-		[&]<std::size_t... i>(std::index_sequence<i...>) __attribute__((target("avx2,fma"), always_inline)) { (f(std::integral_constant<std::size_t, i>{}), ...); }(std::make_index_sequence<N>{});
-	}
 
 	/// how many vectors of a line the kernel takes at once for a number of rows: at most 12 sums
 	constexpr std::size_t line_vectors(std::size_t rows) noexcept { return rows == 1 ? 8 : rows == 2 ? 6 : rows == 3 ? 4 : rows == 4 ? 3 : 2; }
@@ -760,7 +774,6 @@ namespace sw { namespace universal { namespace posit_batch {
 	template<typename L, std::size_t R, std::size_t C>
 	POSIT_AVX2 inline void line_kernel(std::size_t K, const typename L::Real* a, const typename L::Real* x, const std::ptrdiff_t* column, typename L::Real* s, std::size_t stride) noexcept {
 		using V = typename L::V;
-#define POSIT_AVX2_STEP __attribute__((target("avx2,fma"), always_inline))
 		V sum[R][C];
 		unroll<R>([&](auto r) POSIT_AVX2_STEP { unroll<C>([&](auto c) POSIT_AVX2_STEP { sum[r][c] = L::zero(); }); });
 		for (std::size_t k = 0; k < K; ++k, a += R) {
@@ -785,7 +798,6 @@ namespace sw { namespace universal { namespace posit_batch {
 		unroll<R>([&](auto r) POSIT_AVX2_STEP {
 			unroll<C>([&](auto c) POSIT_AVX2_STEP { typename L::Real* const p = s + r * stride + c * L::W; L::store(p, L::add(L::load(p), sum[r][c])); });
 		});
-#undef POSIT_AVX2_STEP
 	}
 	template<typename L>
 	using line_function = void (*)(std::size_t, const typename L::Real*, const typename L::Real*, const std::ptrdiff_t*, typename L::Real*, std::size_t) noexcept;

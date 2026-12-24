@@ -58,10 +58,31 @@ namespace sw { namespace universal { namespace posit_batch {
 	///////////////////////////////////////////////////////////////////
 	///   decode
 
+	/// The floats of all encodings of 8 bits, from the most negative one on
+	template<unsigned es>
+	struct floats_of_8_bits {
+		alignas(64) float value[256];
+		constexpr floats_of_8_bits() noexcept : value{} {
+			for (int u = -128; u < 128; ++u) {
+				const posit_word::word w = posit_word::word(std::uint8_t(u));
+				value[128 + u] = u == -128 ? std::bit_cast<float>(0x7FC00000u) : u == 0 ? 0.0f : float(std::bit_cast<double>(posit_word::double_bits<8, es>(w)));
+			}
+		}
+	};
+	template<unsigned es> inline constexpr floats_of_8_bits<es> float_table{};
+
 	/// eight encodings of at most 16 bits, sign-extended in 32-bit lanes, as floats. NaR is a NaN
 	template<unsigned nbits, unsigned es>
 	POSIT_AVX2_INLINE __m256 decode_ps(__m256i u) noexcept {
 		static_assert(fits_float<nbits, es>, "decode_ps: not every value of this posit is a float");
+		// The 256 floats take 1 KB of the first cache, and reading eight takes half the time of the code below. The
+		// processor waits for the old value of the register a gather writes to. So it starts from a new one, which
+		// gcc leaves out if it knows that the mask is complete
+		if constexpr (nbits == 8u) {
+			__m256i all = _mm256_set1_epi32(-1);
+			__asm__("" : "+x"(all));
+			return _mm256_mask_i32gather_ps(_mm256_setzero_ps(), float_table<es>.value + 128, u, _mm256_castsi256_ps(all), 4);
+		}
 		const __m256i x    = _mm256_slli_epi32(u, 32 - int(nbits));                // the sign on top
 		const __m256i y    = _mm256_slli_epi32(_mm256_abs_epi32(x), 1);             // the magnitude, its regime on top
 		const __m256i ones = _mm256_srai_epi32(y, 31);                              // -1 for a regime of ones

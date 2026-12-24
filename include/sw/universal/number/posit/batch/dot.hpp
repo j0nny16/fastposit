@@ -96,6 +96,27 @@ namespace sw { namespace universal { namespace posit_batch {
 	template<unsigned nbits, unsigned es, typename bt>
 	POSIT_AVX2 inline bool sum(std::size_t n, const posit<nbits, es, bt>* a, std::size_t inca, posit<nbits, es, bt>& result) noexcept {
 		static_assert(vectorizable<nbits, es, bt>, "sum: this posit configuration has no vector code");
+		if (inca == 1u && n >= 32u) {
+			// most sums of 8 and 16 bits are exact, and to prove it takes a fraction of the time of the sum
+			const extent range = extent_of(a, n);
+			if (exact<double>(range.largest * double(n), range.unit)) {
+				__m256d s[4] = { _mm256_setzero_pd(), _mm256_setzero_pd(), _mm256_setzero_pd(), _mm256_setzero_pd() };
+				std::size_t i = 0;
+				for (; i + 16u <= n; i += 16u) {
+					const eight_doubles x = decode_pd<nbits, es>(load_encodings<nbits>(a + i)), y = decode_pd<nbits, es>(load_encodings<nbits>(a + i + 8u));
+					s[0] = _mm256_add_pd(x.lo, s[0]); s[1] = _mm256_add_pd(x.hi, s[1]);
+					s[2] = _mm256_add_pd(y.lo, s[2]); s[3] = _mm256_add_pd(y.hi, s[3]);
+				}
+				for (; i < n; i += 8u) {
+					const eight_doubles x = load_strided(a, 1u, i, n - i);
+					s[0] = _mm256_add_pd(x.lo, s[0]); s[1] = _mm256_add_pd(x.hi, s[1]);
+				}
+				alignas(32) double t[4];
+				_mm256_store_pd(t, _mm256_add_pd(_mm256_add_pd(s[0], s[1]), _mm256_add_pd(s[2], s[3])));
+				result = posit<nbits, es, bt>((t[0] + t[1]) + (t[2] + t[3]));
+				return true;
+			}
+		}
 		const __m256d sign = _mm256_set1_pd(-0.0);
 		__m256d s0 = _mm256_setzero_pd(), s1 = s0, m0 = s0, m1 = s0;
 		for (std::size_t i = 0; i < n; i += 8u) {
