@@ -28,435 +28,24 @@
 //   line_products   b is an image that is read in place, for all pixels of a line together
 // and product_sums, for few entries with many terms that come in portions.
 #include <algorithm>
-#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
-#include <new>
-#include <type_traits>
-#include <utility>
+#include <memory>
 #include <vector>
+#include <universal/number/posit/batch/integer_products.hpp>
+#include <universal/number/posit/batch/operands.hpp>
 #include <universal/number/posit/batch/sparse.hpp>
-#include <universal/number/posit/batch/vector_codec.hpp>
 
 namespace sw { namespace universal { namespace posit_batch {
 
 #if POSIT_BATCH_AVX2
 
 	///////////////////////////////////////////////////////////////////
-	///   operands
-
-	/// The range of an array of posits
-	struct extent {
-		double largest = 0.0;                                      // the largest magnitude, infinity when there is a NaR
-		double unit = std::numeric_limits<double>::infinity();     // a power of two that every value is a multiple of
-	};
-	// top = max(top, w), and infinity from the first NaN on
-	inline void raise(double& top, double w) noexcept { if (!(w <= top)) top = w == w ? w : std::numeric_limits<double>::infinity(); }
-	inline extent join(const extent& a, const extent& b) noexcept { return { std::max(a.largest, b.largest), std::min(a.unit, b.unit) }; }
-
-	/// The distance between neighbours at a positive encoding. This value and all larger ones are multiples of it:
-	/// toward larger magnitudes a posit loses fraction bits, but its scale grows at least as fast
-	template<unsigned nbits, unsigned es>
-	inline double unit_at(std::uint32_t code) noexcept {
-		const std::uint32_t y = code << (33u - nbits);             // without the sign
-		const int run = (y >> 31) != 0u ? std::countl_one(y) : std::countl_zero(y);
-		const int rest = int(nbits) - 2 - run;                     // bits after the regime: exponent, then fraction
-		posit<nbits, es> p;
-		p.setbits(code);
-		return std::ldexp(1.0, std::ilogb(double(p)) - (rest > int(es) ? rest - int(es) : 0));
-	}
-
-	/// the range of n posits, from the smallest and the largest encoding of their magnitudes
-	template<unsigned nbits, unsigned es, typename bt>
-	POSIT_AVX2 inline extent extent_of(const posit<nbits, es, bt>* x, std::size_t n) noexcept {
-		static_assert(vectorizable<nbits, es, bt>, "extent_of: this posit configuration has no vector code");
-		using Code = std::conditional_t<nbits == 8u, std::uint8_t, std::conditional_t<nbits == 16u, std::uint16_t, std::uint32_t>>;
-		static_assert(sizeof(*x) == sizeof(Code));
-		constexpr std::size_t step = 32u / sizeof(Code);
-		__m256i top = _mm256_setzero_si256(), low = _mm256_set1_epi32(-1);
-		alignas(32) Code part[step] = {};
-		for (std::size_t i = 0; i < n; i += step) {
-			const void* from = x + i;
-			if (n - i < step) { std::memcpy(part, x + i, (n - i) * sizeof(Code)); from = part; }
-			const __m256i u = _mm256_loadu_si256(static_cast<const __m256i*>(from));
-			// a zero, less one, is the largest number
-			if constexpr (nbits == 8u) {
-				const __m256i m = _mm256_abs_epi8(u);
-				top = _mm256_max_epu8(top, m); low = _mm256_min_epu8(low, _mm256_sub_epi8(m, _mm256_set1_epi8(1)));
-			}
-			else if constexpr (nbits == 16u) {
-				const __m256i m = _mm256_abs_epi16(u);
-				top = _mm256_max_epu16(top, m); low = _mm256_min_epu16(low, _mm256_sub_epi16(m, _mm256_set1_epi16(1)));
-			}
-			else {
-				const __m256i m = _mm256_abs_epi32(u);
-				top = _mm256_max_epu32(top, m); low = _mm256_min_epu32(low, _mm256_sub_epi32(m, _mm256_set1_epi32(1)));
-			}
-		}
-		_mm256_store_si256(reinterpret_cast<__m256i*>(part), top);
-		const std::uint32_t largest = *std::max_element(part, part + step);
-		_mm256_store_si256(reinterpret_cast<__m256i*>(part), low);
-		const std::uint32_t smallest = std::uint32_t(*std::min_element(part, part + step)) + 1u;
-		extent range;
-		if (largest == 0u) return range;
-		if (largest > posit_word::maxpos<nbits>) range.largest = std::numeric_limits<double>::infinity();
-		else {
-			posit<nbits, es, bt> p;
-			p.setbits(largest);
-			range.largest = double(p);
-		}
-		range.unit = unit_at<nbits, es>(std::min(smallest, std::uint32_t(posit_word::maxpos<nbits>)));
-		return range;
-	}
-
-	/// whether every sum of magnitude up to reach, of multiples of unit, is a Real. Never with a NaR, which makes
-	/// reach infinite: the unit of zeros is infinite, too, and in a quire zero times NaR is zero
-	template<typename Real>
-	constexpr bool exact(double reach, double unit) noexcept {
-		return reach < std::numeric_limits<double>::infinity() && reach * (1.0 + 1.0e-6) * double(lanes_of<Real>::unit) <= unit;
-	}
-
-	/// whether all sums c + a b of K products are exact in Real, from the ranges alone
-	template<typename Real>
-	constexpr bool exact(const extent& a, const extent& b, std::size_t K, const extent& c = {}) noexcept {
-		return exact<Real>(a.largest * b.largest * double(K) + c.largest, std::min(a.unit * b.unit, c.unit));
-	}
-
-	/// n posits as floats or doubles
-	template<unsigned nbits, unsigned es, typename bt, typename Real>
-	POSIT_AVX2 inline void decode(const posit<nbits, es, bt>* x, std::size_t n, Real* y) noexcept {
-		static_assert(vectorizable<nbits, es, bt>, "decode: this posit configuration has no vector code");
-		static_assert(sizeof(*x) * 8u == nbits);
-		using Eight = eight<nbits, es, lanes_of<Real>>;
-		if (n >= 8) {
-			for (std::size_t i = 0; i + 8 <= n; i += 8) Eight::load(x + i).to(y + i);
-			if (n % 8 != 0) Eight::load(x + n - 8).to(y + n - 8);       // some once more
-			return;
-		}
-		alignas(32) unsigned char part[nbits] = {};
-		alignas(32) Real out[8];
-		std::memcpy(part, x, n * sizeof(*x));
-		Eight::load(part).to(out);
-		for (std::size_t i = 0; i < n; ++i) y[i] = out[i];
-	}
-
-	/// Uninitialized memory for n elements on a cache line boundary: a vector load across two lines costs two
-	template<typename T>
-	class buffer {
-	public:
-		explicit buffer(std::size_t n) : p_(static_cast<T*>(::operator new(n * sizeof(T) + 1u, std::align_val_t(64)))) {}
-		~buffer() { ::operator delete(p_, std::align_val_t(64)); }
-		buffer(const buffer&) = delete;
-		buffer& operator=(const buffer&) = delete;
-		T* data() noexcept { return p_; }
-		const T* data() const noexcept { return p_; }
-		T& operator[](std::size_t i) noexcept { return p_[i]; }
-		const T& operator[](std::size_t i) const noexcept { return p_[i]; }
-	private:
-		static_assert(std::is_trivially_copyable_v<T> && std::is_trivially_destructible_v<T>);
-		T* p_;
-	};
-
-	/// A matrix read in place: x(i, k) = data[row[i] + column[k]], of posits or decoded numbers. Offsets describe
-	/// a matrix, its transpose, and the patches an image shows to a convolution alike
-	template<typename T>
-	struct operand {
-		const T* data;
-		const std::ptrdiff_t* row;
-		const std::ptrdiff_t* column;
-	};
-
-	/// where a matrix of results goes: out(i, j) = data[row[i] + j * column]
-	template<typename Posit>
-	struct destination {
-		Posit* data;
-		const std::ptrdiff_t* row;
-		std::ptrdiff_t column;
-	};
-
-	/// how many entries there were, and how many of them stages 0 and 1 left open, for tests and tuning
-	struct statistics { std::uint64_t entries = 0, compensated = 0; };
-
-	///////////////////////////////////////////////////////////////////
-	///   one dot product, exactly or nearly
-
-	/// hi + lo, off from the exact sum by at most error
-	struct expansion { double hi, lo, error; };
-
-	// s += x, and the rounding error, exactly
-	inline double add_exactly(double& s, double x) noexcept {
-		const double t = s + x;
-		const double z = t - s;
-		const double e = (s - (t - z)) + (x - z);
-		s = t;
-		return e;
-	}
-
-	/// A sum of products with the rounding error of every operation carried along. exact_products: every
-	/// product of two values of at most 26 bits is a double, that of two 32-bit posits leaves an error
-	template<bool exact_products>
-	class compensated_sum {
-		using L = double_lanes;
-		static constexpr std::size_t lanes = L::W, unroll = 4;
-	public:
-		static constexpr std::size_t step = lanes * unroll;
-		POSIT_AVX2_INLINE compensated_sum() noexcept { for (std::size_t v = 0; v < unroll; ++v) hi[v] = lo[v] = rest[v] = _mm256_setzero_pd(); }
-		/// adds x[i] y[i] for i < step
-		POSIT_AVX2_INLINE void add(const double* x, const double* y) noexcept {
-			const __m256d sign = _mm256_set1_pd(-0.0);
-			for (std::size_t v = 0; v < unroll; ++v) {
-				const __m256d p = _mm256_loadu_pd(x + lanes * v), q = _mm256_loadu_pd(y + lanes * v);
-				const __m256d product = L::mul(p, q);
-				if constexpr (!exact_products) {
-					const __m256d e = add_exactly<L>(lo[v], L::fms(p, q, product));
-					rest[v] = _mm256_add_pd(rest[v], _mm256_andnot_pd(sign, e));
-				}
-				const __m256d e = add_exactly<L>(lo[v], add_exactly<L>(hi[v], product));
-				rest[v] = _mm256_add_pd(rest[v], _mm256_andnot_pd(sign, e));
-			}
-		}
-		/// c + the sum
-		POSIT_AVX2_INLINE expansion total(double c) const noexcept {
-			expansion sum{ c, 0.0, 0.0 };
-			for (std::size_t v = 0; v < unroll; ++v) {
-				alignas(32) double h[lanes], l[lanes], r[lanes];
-				_mm256_store_pd(h, hi[v]); _mm256_store_pd(l, lo[v]); _mm256_store_pd(r, rest[v]);
-				for (std::size_t i = 0; i < lanes; ++i) {
-					sum.error += std::fabs(add_exactly(sum.lo, add_exactly(sum.hi, h[i])));
-					sum.error += std::fabs(add_exactly(sum.lo, l[i])) + r[i];
-				}
-			}
-			return sum;
-		}
-	private:
-		__m256d hi[unroll], lo[unroll], rest[unroll];
-	};
-
-	// a number of an operand as a double, and as a posit
-	inline double native(float x) noexcept { return double(x); }
-	inline double native(double x) noexcept { return x; }
-	template<unsigned nbits, unsigned es, typename bt>
-	inline double native(const posit<nbits, es, bt>& x) noexcept { return double(x); }
-
-	/// c + the sum over k < K of a[a_column[k]] b[b_column[k]]
-	template<bool exact_products, typename A, typename B>
-	POSIT_AVX2 inline expansion compensated_dot(const A* a, const std::ptrdiff_t* a_column, const B* b, const std::ptrdiff_t* b_column, std::size_t K, double c) noexcept {
-		compensated_sum<exact_products> sum;
-		constexpr std::size_t step = compensated_sum<exact_products>::step;
-		alignas(32) double x[step], y[step];
-		for (std::size_t k = 0; k < K; k += step) {
-			for (std::size_t i = 0; i < step; ++i) {
-				const bool inside = k + i < K;
-				x[i] = inside ? native(a[a_column[k + i]]) : 0.0;
-				y[i] = inside ? native(b[b_column[k + i]]) : 0.0;
-			}
-			sum.add(x, y);
-		}
-		return sum.total(c);
-	}
-
-	// x + y rounded to odd: a later rounding to fewer bits then rounds the exact sum
-	inline double add_to_odd(double x, double y) noexcept {
-		const double e = add_exactly(x, y);
-		std::uint64_t bits = std::bit_cast<std::uint64_t>(x);
-		if (e != 0.0 && (bits & 1u) == 0u) bits += ((e < 0.0) == (x < 0.0)) ? 1u : ~std::uint64_t(0);
-		return std::bit_cast<double>(bits);
-	}
-
-	/// the encoding every number of the expansion's interval rounds to; false when there are two
-	template<unsigned nbits, unsigned es, typename bt>
-	inline bool settle(const expansion& x, posit<nbits, es, bt>& result) noexcept {
-		if (!(std::fabs(x.hi) + std::fabs(x.lo) + x.error < 1.0e300)) return false;   // a NaR among the operands
-		result = posit<nbits, es, bt>(add_to_odd(x.hi, x.lo));
-		if (x.error == 0.0) return true;
-		// the additions that formed error, and those below, round: widen by more than they lose
-		const double reach = x.error * 1.0625 + std::fabs(x.lo) * 4.0e-16;
-		return posit<nbits, es, bt>(add_to_odd(x.hi, x.lo - reach)) == posit<nbits, es, bt>(add_to_odd(x.hi, x.lo + reach));
-	}
-
-	/// one entry by stages 2 and 3
-	template<unsigned nbits, unsigned es, typename bt, typename A, typename B>
-	inline posit<nbits, es, bt> settle_dot(const A* a, const std::ptrdiff_t* a_column, const B* b, const std::ptrdiff_t* b_column, std::size_t K, const posit<nbits, es, bt>& c) {
-		using Posit = posit<nbits, es, bt>;
-		Posit result;
-		if (settle(compensated_dot<(nbits <= 16u)>(a, a_column, b, b_column, K, double(c)), result)) return result;
-		quire<Posit> q;
-		q = c;
-		for (std::size_t k = 0; k < K; ++k) q += quire_mul(Posit(a[a_column[k]]), Posit(b[b_column[k]]));
-		return quire_resolve(q);
-	}
-
-	///////////////////////////////////////////////////////////////////
-	///   sums to posits
-
-	/// Eight arrays of eight encodings, from[i][j], as to[j * step + i], step counted in encodings
-	template<unsigned nbits>
-	POSIT_AVX2_INLINE void transpose_eight(const void* const* from, void* to, std::ptrdiff_t step) noexcept {
-		unsigned char* const out = static_cast<unsigned char*>(to);
-		step *= std::ptrdiff_t(nbits / 8u);
-		if constexpr (nbits == 8u) {
-			const auto pair = [&](std::size_t i) POSIT_AVX2 {
-				return _mm_unpacklo_epi8(_mm_loadl_epi64(static_cast<const __m128i*>(from[i])), _mm_loadl_epi64(static_cast<const __m128i*>(from[i + 1])));
-			};
-			const __m128i a0 = pair(0), a1 = pair(2), a2 = pair(4), a3 = pair(6);
-			const __m128i b0 = _mm_unpacklo_epi16(a0, a1), b1 = _mm_unpackhi_epi16(a0, a1), b2 = _mm_unpacklo_epi16(a2, a3), b3 = _mm_unpackhi_epi16(a2, a3);
-			const __m128i c[4] = { _mm_unpacklo_epi32(b0, b2), _mm_unpackhi_epi32(b0, b2), _mm_unpacklo_epi32(b1, b3), _mm_unpackhi_epi32(b1, b3) };
-			for (std::ptrdiff_t i = 0; i < 4; ++i) {
-				_mm_storel_epi64(reinterpret_cast<__m128i*>(out + 2 * i * step), c[i]);
-				_mm_storeh_pd(reinterpret_cast<double*>(out + (2 * i + 1) * step), _mm_castsi128_pd(c[i]));
-			}
-		}
-		else if constexpr (nbits == 16u) {
-			__m128i a[8], b[8];
-			for (std::size_t i = 0; i < 4; ++i) {
-				const __m128i x = _mm_loadu_si128(static_cast<const __m128i*>(from[2 * i])), y = _mm_loadu_si128(static_cast<const __m128i*>(from[2 * i + 1]));
-				a[i] = _mm_unpacklo_epi16(x, y); a[i + 4] = _mm_unpackhi_epi16(x, y);
-			}
-			for (std::size_t i = 0; i < 8; i += 4) {
-				b[i]     = _mm_unpacklo_epi32(a[i], a[i + 1]); b[i + 1] = _mm_unpackhi_epi32(a[i], a[i + 1]);
-				b[i + 2] = _mm_unpacklo_epi32(a[i + 2], a[i + 3]); b[i + 3] = _mm_unpackhi_epi32(a[i + 2], a[i + 3]);
-			}
-			for (std::ptrdiff_t i = 0; i < 4; ++i) {
-				const std::ptrdiff_t g = (i / 2) * 4 + i % 2;
-				_mm_storeu_si128(reinterpret_cast<__m128i*>(out + 2 * i * step), _mm_unpacklo_epi64(b[g], b[g + 2]));
-				_mm_storeu_si128(reinterpret_cast<__m128i*>(out + (2 * i + 1) * step), _mm_unpackhi_epi64(b[g], b[g + 2]));
-			}
-		}
-		else {
-			__m256i a[8], b[8];
-			for (std::size_t i = 0; i < 8; i += 2) {
-				const __m256i x = _mm256_loadu_si256(static_cast<const __m256i*>(from[i])), y = _mm256_loadu_si256(static_cast<const __m256i*>(from[i + 1]));
-				a[i] = _mm256_unpacklo_epi32(x, y); a[i + 1] = _mm256_unpackhi_epi32(x, y);
-			}
-			for (std::size_t i = 0; i < 8; i += 4) {
-				b[i]     = _mm256_unpacklo_epi64(a[i], a[i + 2]);     b[i + 1] = _mm256_unpackhi_epi64(a[i], a[i + 2]);
-				b[i + 2] = _mm256_unpacklo_epi64(a[i + 1], a[i + 3]); b[i + 3] = _mm256_unpackhi_epi64(a[i + 1], a[i + 3]);
-			}
-			for (std::ptrdiff_t i = 0; i < 4; ++i) {
-				_mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i * step), _mm256_permute2x128_si256(b[i], b[i + 4], 0x20));
-				_mm256_storeu_si256(reinterpret_cast<__m256i*>(out + (i + 4) * step), _mm256_permute2x128_si256(b[i], b[i + 4], 0x31));
-			}
-		}
-	}
-
-	/// out(i, j) = encodings[i * stride + j] for i < rows, j < columns
-	template<typename Posit>
-	POSIT_AVX2 inline void write_block(const Posit* encodings, std::size_t stride, std::size_t rows, std::size_t columns, const destination<Posit>& out) noexcept {
-		constexpr unsigned nbits = sizeof(Posit) * 8u;
-		const std::ptrdiff_t* const row = out.row;
-		if (out.column == 1) {
-			for (std::size_t i = 0; i < rows; ++i) std::memcpy(static_cast<void*>(out.data + row[i]), encodings + i * stride, columns * sizeof(Posit));
-			return;
-		}
-		// neighbouring rows, such as the pixels of an image, go out column by column
-		std::size_t i = 0;
-		for (; i + 8 <= rows; i += 8) {
-			bool neighbors = true;
-			for (std::size_t r = 1; r < 8; ++r) neighbors = neighbors && row[i + r] == row[i] + std::ptrdiff_t(r);
-			if (!neighbors) break;
-			std::size_t j = 0;
-			for (; j + 8 <= columns; j += 8) {
-				const void* from[8];
-				for (std::size_t r = 0; r < 8; ++r) from[r] = encodings + (i + r) * stride + j;
-				transpose_eight<nbits>(from, out.data + row[i] + std::ptrdiff_t(j) * out.column, out.column);
-			}
-			for (; j < columns; ++j) for (std::size_t r = 0; r < 8; ++r) out.data[row[i] + std::ptrdiff_t(j) * out.column + std::ptrdiff_t(r)] = encodings[(i + r) * stride + j];
-		}
-		for (; i < rows; ++i) for (std::size_t j = 0; j < columns; ++j) out.data[row[i] + std::ptrdiff_t(j) * out.column] = encodings[i * stride + j];
-	}
-
-	/// The encodings of n exact sums, eight at a time, n rounded up to a multiple of 8
-	template<unsigned nbits, unsigned es, typename Real>
-	POSIT_AVX2 inline void encode_row(const Real* s, std::size_t n, void* encodings) noexcept {
-		for (std::size_t j = 0; j < n; j += 8) eight<nbits, es, lanes_of<Real>>::from(s + j).store(static_cast<unsigned char*>(encodings) + j * (nbits / 8u));
-	}
-
-	/// The encodings of n exact sums as posits: writes no more than n
-	template<unsigned nbits, unsigned es, typename bt, typename Real>
-	POSIT_AVX2 inline void encode_line(const Real* s, std::size_t n, posit<nbits, es, bt>* out) noexcept {
-		using Eight = eight<nbits, es, lanes_of<Real>>;
-		std::size_t j = 0;
-		for (; j + 8 <= n; j += 8) Eight::from(s + j).store(out + j);
-		if (j < n) {
-			alignas(32) unsigned char part[nbits];
-			Eight::from(s + j).store(part);
-			std::memcpy(static_cast<void*>(out + j), part, (n - j) * sizeof(*out));
-		}
-	}
-
-	/// Stage 1 for one row: the encodings of n sums s with error bounds e, eight at a time, n rounded up
-	/// to a multiple of 8. Bit j of open is set for an entry the bound does not settle
-	template<unsigned nbits, unsigned es, typename Real>
-	POSIT_AVX2 inline void round_row(const Real* s, const Real* e, std::size_t n, void* encodings, std::uint8_t* open) noexcept {
-		constexpr std::size_t bytes = nbits / 8u;
-		for (std::size_t j = 0; j < n; j += 8) {
-			__m256i below, above;
-			unsigned finite;
-			if constexpr (std::is_same_v<Real, float>) {
-				const __m256 v = _mm256_loadu_ps(s + j), r = _mm256_loadu_ps(e + j);
-				const __m256 top = _mm256_add_ps(v, r);
-				below = encode_ps<nbits, es>(_mm256_sub_ps(v, r));
-				above = encode_ps<nbits, es>(top);
-				finite = unsigned(_mm256_movemask_ps(_mm256_cmp_ps(_mm256_sub_ps(top, top), _mm256_setzero_ps(), _CMP_EQ_OQ)));
-			}
-			else {
-				const __m256d v0 = _mm256_loadu_pd(s + j), v1 = _mm256_loadu_pd(s + j + 4);
-				const __m256d r0 = _mm256_loadu_pd(e + j), r1 = _mm256_loadu_pd(e + j + 4);
-				const __m256d t0 = _mm256_add_pd(v0, r0), t1 = _mm256_add_pd(v1, r1);
-				below = encode_pd<nbits, es>(_mm256_sub_pd(v0, r0), _mm256_sub_pd(v1, r1));
-				above = encode_pd<nbits, es>(t0, t1);
-				finite = unsigned(_mm256_movemask_pd(_mm256_cmp_pd(_mm256_sub_pd(t0, t0), _mm256_setzero_pd(), _CMP_EQ_OQ)))
-				       | unsigned(_mm256_movemask_pd(_mm256_cmp_pd(_mm256_sub_pd(t1, t1), _mm256_setzero_pd(), _CMP_EQ_OQ))) << 4;
-			}
-			const unsigned same = unsigned(_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(below, above))));
-			open[j / 8] = std::uint8_t(~(same & finite));
-			store_encodings<nbits>(static_cast<unsigned char*>(encodings) + j * bytes, below);
-		}
-	}
-
-	/// Turns blocks of sums into posits: stages 0 and 1 for all entries, and settle(i, j) for those left open
-	template<unsigned nbits, unsigned es, typename bt, typename Real>
-	class rounding {
-	public:
-		using Posit = posit<nbits, es, bt>;
-		/// for blocks of up to rows by stride entries, stride a multiple of 8
-		rounding(std::size_t rows, std::size_t stride) : stride_(stride), encodings_(rows * stride), open_(stride / 8u + 1u) {}
-
-		/// s(i, j) = sums[i * stride + j]. bound[j]: the error bound of column j, or null when the sums are exact
-		template<typename Settle>
-		void run(const Real* sums, const Real* bound, std::size_t rows, std::size_t columns, const destination<Posit>& out, std::size_t first_row, statistics* count, Settle&& settle) {
-			std::uint64_t settled = 0;
-			for (std::size_t i = 0; i < rows; ++i) {
-				Posit* const e = encodings_.data() + i * stride_;
-				if (bound == nullptr) { encode_row<nbits, es>(sums + i * stride_, columns, e); continue; }
-				round_row<nbits, es>(sums + i * stride_, bound, columns, e, open_.data());
-				for (std::size_t j8 = 0; j8 * 8 < columns; ++j8) {
-					for (unsigned bits = open_[j8]; bits != 0u; bits &= bits - 1u) {
-						const std::size_t j = 8 * j8 + std::size_t(std::countr_zero(bits));
-						if (j >= columns) break;
-						e[j] = settle(i, j);
-						++settled;
-					}
-				}
-			}
-			write_block(encodings_.data(), stride_, rows, columns, destination<Posit>{ out.data, out.row + first_row, out.column });
-			if (count != nullptr) { count->entries += rows * columns; count->compensated += settled; }
-		}
-
-	private:
-		std::size_t stride_;
-		buffer<Posit> encodings_;
-		buffer<std::uint8_t> open_;
-	};
-
-	///////////////////////////////////////////////////////////////////
 	///   the kernel: rows times a panel of columns
 
-	inline constexpr std::size_t block_terms = 256;                     // terms per call of a kernel: they stay in the first cache
-	inline constexpr std::size_t kernel_rows = 6;                       // 6 x 2 sums, 2 columns and a row value fill the 16 registers
 	template<typename Real>
 	inline constexpr std::size_t panel_width = 2u * lanes_of<Real>::W;
 
@@ -511,11 +100,6 @@ namespace sw { namespace universal { namespace posit_batch {
 		case 5: kernel<L, 5>(K, a, column, b, s, stride); break;
 		default: kernel<L, 6>(K, a, column, b, s, stride); break;
 		}
-	}
-
-	/// how many rows the kernel takes next. A few rows cost as much as four, so the last ones go in two halves
-	constexpr std::size_t next_rows(std::size_t left) noexcept {
-		return left >= 2 * kernel_rows ? kernel_rows : left > kernel_rows ? (left + 1) / 2 : left;
 	}
 
 	/// s(i, j) += the sum over k < K <= block_terms of a(row[i], column[k]) b(k, j) for all rows and one packed panel
@@ -587,70 +171,12 @@ namespace sw { namespace universal { namespace posit_batch {
 	///////////////////////////////////////////////////////////////////
 	///   many dot products
 
-	/// The operand b of  out(i, j) = c(j) + sum over k < K of a(i, k) b(j, k),  j < columns, every entry rounded
-	/// once, packed for the kernel. Stages 2 and 3 read b and c again, so they have to outlive this object
+	/// The entries out(i, j) = c(j) + sum over k < K of a(i, k) b(j, k) with floats or doubles, for one use of b: every panel
+	/// of columns is packed block by block, multiplied by all rows and rounded before the next one, so that packed numbers
+	/// and sums never leave the cache
 	template<unsigned nbits, unsigned es, typename bt, typename Real>
-	class products {
-		using L = lanes_of<Real>;
-	public:
-		using Posit = posit<nbits, es, bt>;
-		static_assert(vectorizable<nbits, es, bt>, "products: this posit configuration has no vector code");
-		static constexpr std::size_t width = panel_width<Real>;
-
-		/// range: that of b. c: one value per column, or none
-		products(const operand<Posit>& b, const extent& range, std::size_t columns, std::size_t K, const Posit* c = nullptr)
-			: b_(b), columns_(columns), K_(K), c_(c), range_(range), addend_(c != nullptr ? extent_of(c, columns) : extent{}),
-			  panels_((columns + width - 1) / width), packed_(panels_ * width * K), weight_(panels_ * width) {
-			for (std::size_t j = 0; j < panels_ * width; ++j) weight_[j] = 0.0;
-			for (std::size_t p = 0; p < panels_; ++p) {
-				pack<L>(b.data, b.row + p * width, std::min(columns - p * width, width), b.column, K, packed_.data() + p * width * K, &weight_[p * width]);
-			}
-		}
-
-		/// the entries of rows first .. last - 1. range: that of a
-		void run(const operand<Real>& a, const extent& range, std::size_t first, std::size_t last, const destination<Posit>& out, statistics* count = nullptr) const {
-			constexpr std::size_t block_rows = 16 * kernel_rows;
-			const std::size_t stride = panels_ * width, most_rows = std::min(last - first, block_rows);
-			if (first >= last) return;
-			buffer<Real> sums(most_rows * stride), start(stride), bound(stride);
-			rounding<nbits, es, bt, Real> round(most_rows, stride);
-			double heaviest = 0.0;
-			for (std::size_t j = 0; j < stride; ++j) {
-				start[j] = (c_ != nullptr && j < columns_) ? Real(c_[j]) : Real(0);
-				bound[j] = Real(error_units(K_) * double(L::unit) * (range.largest * weight_[j] + std::fabs(double(start[j]))));
-				raise(heaviest, weight_[j]);
-			}
-			const bool exact_sums = exact<Real>(range.largest * heaviest + addend_.largest, std::min(range.unit * range_.unit, addend_.unit));
-			for (std::size_t i0 = first; i0 < last; i0 += block_rows) {
-				const std::size_t rows = std::min(last - i0, block_rows);
-				for (std::size_t i = 0; i < rows; ++i) std::memcpy(sums.data() + i * stride, start.data(), stride * sizeof(Real));
-				for (std::size_t k0 = 0; k0 < K_; k0 += block_terms) {
-					const std::size_t terms = std::min(K_ - k0, block_terms);
-					for (std::size_t p = 0; p < panels_; ++p) {
-						multiply_panel<L>(rows, terms, a.data, a.row + i0, a.column + k0, packed_.data() + (p * K_ + k0) * width, sums.data() + p * width, stride);
-					}
-				}
-				round.run(sums.data(), exact_sums ? nullptr : bound.data(), rows, columns_, out, i0, count, [&](std::size_t i, std::size_t j) {
-					return settle_dot(a.data + a.row[i0 + i], a.column, b_.data + b_.row[j], b_.column, K_, c_ != nullptr ? c_[j] : Posit(0));
-				});
-			}
-		}
-
-	private:
-		operand<Posit> b_;
-		std::size_t columns_, K_;
-		const Posit* c_;
-		extent range_, addend_;
-		std::size_t panels_;
-		buffer<Real> packed_;         // panels of width columns, k by k
-		buffer<double> weight_;       // the sum of |b(j, k)| over k
-	};
-
-	/// The same product for one use of b: every panel of columns is packed block by block, multiplied by all rows
-	/// and rounded before the next one, so that packed numbers and sums never leave the cache
-	template<unsigned nbits, unsigned es, typename bt, typename Real>
-	void multiply(const operand<Real>& a, const extent& range_a, std::size_t rows, const operand<posit<nbits, es, bt>>& b, const extent& range_b, std::size_t columns, std::size_t K,
-	              const posit<nbits, es, bt>* c, const destination<posit<nbits, es, bt>>& out, statistics* count = nullptr) {
+	void multiply_native(const operand<Real>& a, const extent& range_a, std::size_t rows, const operand<posit<nbits, es, bt>>& b, const extent& range_b, std::size_t columns, std::size_t K,
+	                     const posit<nbits, es, bt>* c, const destination<posit<nbits, es, bt>>& out, statistics* count = nullptr) {
 		using L = lanes_of<Real>;
 		using Posit = posit<nbits, es, bt>;
 		constexpr std::size_t width = panel_width<Real>, block_rows = 64 * kernel_rows;
@@ -683,6 +209,95 @@ namespace sw { namespace universal { namespace posit_batch {
 				});
 			}
 		}
+	}
+
+	/// The integers of an operand b that is packed once, for the formats that have such a kernel
+	template<unsigned nbits, unsigned es, typename bt>
+	struct integers_for {
+		using Posit = posit<nbits, es, bt>;
+		integers_for(const operand<Posit>&, const extent&, std::size_t, std::size_t, const Posit*) noexcept {}
+		static constexpr bool suits() noexcept { return false; }
+		template<typename T>
+		static constexpr bool run(const operand<T>&, const extent&, std::size_t, const destination<Posit>&, statistics*) noexcept { return false; }
+	};
+	template<unsigned es, typename bt> requires (es <= 2u)
+	struct integers_for<8, es, bt> : integer_products<es, bt> { using integer_products<es, bt>::integer_products; };
+
+	/// The operand b of  out(i, j) = c(j) + sum over k < K of a(i, k) b(j, k),  j < columns, every entry rounded
+	/// once, packed for the kernel. Stages 2 and 3 read b and c again, so they have to outlive this object
+	template<unsigned nbits, unsigned es, typename bt, typename Real>
+	class products {
+		using L = lanes_of<Real>;
+	public:
+		using Posit = posit<nbits, es, bt>;
+		static_assert(vectorizable<nbits, es, bt>, "products: this posit configuration has no vector code");
+		static constexpr std::size_t width = panel_width<Real>;
+
+		/// range: that of b. c: one value per column, or none
+		products(const operand<Posit>& b, const extent& range, std::size_t columns, std::size_t K, const Posit* c = nullptr)
+			: b_(b), columns_(columns), K_(K), c_(c), range_(range), addend_(c != nullptr ? extent_of(c, columns) : extent{}), integers_(b, range, columns, K, c),
+			  panels_(integers_.suits() ? 0u : (columns + width - 1) / width), packed_(panels_ * width * K), weight_(panels_ * width) {
+			for (std::size_t j = 0; j < panels_ * width; ++j) weight_[j] = 0.0;
+			for (std::size_t p = 0; p < panels_; ++p) {
+				pack<L>(b.data, b.row + p * width, std::min(columns - p * width, width), b.column, K, packed_.data() + p * width * K, &weight_[p * width]);
+			}
+		}
+
+		/// the entries of rows first .. last - 1. range: that of a
+		void run(const operand<Real>& a, const extent& range, std::size_t first, std::size_t last, const destination<Posit>& out, statistics* count = nullptr) const {
+			constexpr std::size_t block_rows = 16 * kernel_rows;
+			if (first >= last) return;
+			if (integers_.suits()) {
+				const operand<Real> from{ a.data, a.row + first, a.column };
+				const destination<Posit> to{ out.data, out.row + first, out.column };
+				if (!integers_.run(from, range, last - first, to, count)) multiply_native(from, range, last - first, b_, range_, columns_, K_, c_, to, count);
+				return;
+			}
+			const std::size_t stride = panels_ * width, most_rows = std::min(last - first, block_rows);
+			buffer<Real> sums(most_rows * stride), start(stride), bound(stride);
+			rounding<nbits, es, bt, Real> round(most_rows, stride);
+			double heaviest = 0.0;
+			for (std::size_t j = 0; j < stride; ++j) {
+				start[j] = (c_ != nullptr && j < columns_) ? Real(c_[j]) : Real(0);
+				bound[j] = Real(error_units(K_) * double(L::unit) * (range.largest * weight_[j] + std::fabs(double(start[j]))));
+				raise(heaviest, weight_[j]);
+			}
+			const bool exact_sums = exact<Real>(range.largest * heaviest + addend_.largest, std::min(range.unit * range_.unit, addend_.unit));
+			for (std::size_t i0 = first; i0 < last; i0 += block_rows) {
+				const std::size_t rows = std::min(last - i0, block_rows);
+				for (std::size_t i = 0; i < rows; ++i) std::memcpy(sums.data() + i * stride, start.data(), stride * sizeof(Real));
+				for (std::size_t k0 = 0; k0 < K_; k0 += block_terms) {
+					const std::size_t terms = std::min(K_ - k0, block_terms);
+					for (std::size_t p = 0; p < panels_; ++p) {
+						multiply_panel<L>(rows, terms, a.data, a.row + i0, a.column + k0, packed_.data() + (p * K_ + k0) * width, sums.data() + p * width, stride);
+					}
+				}
+				round.run(sums.data(), exact_sums ? nullptr : bound.data(), rows, columns_, out, i0, count, [&](std::size_t i, std::size_t j) {
+					return settle_dot(a.data + a.row[i0 + i], a.column, b_.data + b_.row[j], b_.column, K_, c_ != nullptr ? c_[j] : Posit(0));
+				});
+			}
+		}
+
+	private:
+		operand<Posit> b_;
+		std::size_t columns_, K_;
+		const Posit* c_;
+		extent range_, addend_;
+		integers_for<nbits, es, bt> integers_;
+		std::size_t panels_;          // none if integers do
+		buffer<Real> packed_;         // panels of width columns, k by k
+		buffer<double> weight_;       // the sum of |b(j, k)| over k
+	};
+
+	/// The same product for one use of b, which is packed in portions that stay in the cache. 8 bits: with integers, and
+	/// natively from the first column on that does not suit them
+	template<unsigned nbits, unsigned es, typename bt, typename Real>
+	void multiply(const operand<Real>& a, const extent& range_a, std::size_t rows, const operand<posit<nbits, es, bt>>& b, const extent& range_b, std::size_t columns, std::size_t K,
+	              const posit<nbits, es, bt>* c, const destination<posit<nbits, es, bt>>& out, statistics* count = nullptr) {
+		std::size_t done = 0;
+		if constexpr (nbits == 8u && es <= 2u) done = integer_multiply<es, bt, Real>(a, range_a, rows, b, range_b, columns, K, c, out, count);
+		multiply_native(a, range_a, rows, { b.data, b.row + done, b.column }, range_b, columns - done, K, c != nullptr ? c + done : nullptr,
+			{ out.data + std::ptrdiff_t(done) * out.column, out.row, out.column }, count);
 	}
 
 	/// The same products for few entries with many terms, such as the gradient of a small kernel over all pixels
