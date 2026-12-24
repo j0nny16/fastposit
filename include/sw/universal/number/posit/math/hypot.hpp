@@ -8,7 +8,7 @@
 //
 // Correctly rounded at every nbits (#1855): computed by efloat's correctly rounded math library and
 // rounded once into the posit by posit_limbs::evaluate, which applies Ziv's test on the posit side.
-// No native floating-point type is involved, so the posit's whole precision and range hold.
+// The posit's whole precision and range hold. For nbits <= 32 a double answers first, where it can decide.
 #include <universal/number/posit/math/evaluate.hpp>
 
 namespace sw { namespace universal {
@@ -19,7 +19,7 @@ namespace sw { namespace universal {
 	posit<nbits, es, bt> hypot(posit<nbits, es, bt> x, posit<nbits, es, bt> y) {
 		using Posit = posit<nbits, es, bt>;
 		if (x.isnar() || y.isnar()) return Posit(SpecificValue::nar);
-		return posit_limbs::evaluate<Posit>([&](unsigned W) { return hypot(posit_limbs::argument(x, W), posit_limbs::argument(y, W)); });
+		return posit_limbs::evaluate<Posit>([&] { return std::hypot(static_cast<double>(x), static_cast<double>(y)); }, [&](unsigned W) { return hypot(posit_limbs::argument(x, W), posit_limbs::argument(y, W)); }, posit_limbs::Saturation::none);
 	}
 
 	// sqrt(x^2 + y^2 + z^2)

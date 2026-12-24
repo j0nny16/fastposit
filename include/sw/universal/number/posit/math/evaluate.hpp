@@ -21,9 +21,18 @@
 // a tie as 2^-(8 W) relative is not expected for these functions (the table maker's dilemma literature
 // puts the hardest cases near 2^-(2 p)).
 //
+// For the posits of at most 32 bits whose values are all doubles, a double decides nearly every call
+// first (evaluate() with an approximation). The <cmath> functions are good to a few units in the last
+// place, 2^-50 relative; decided() allows them 2^-44, and applies the same test: when both ends of that
+// interval round to the same posit, so does the exact result. The interval holds a posit tie point about
+// once in 2^15 calls for posit<32,2>, and more rarely for narrower posits. Those calls, and a NaN, are
+// left to efloat, so the result does not depend on which <cmath> it was.
+//
 // efloat's rounding mode and status flags are per thread; evaluate() rounds to nearest whatever the
 // mode, and leaves both as it found them. (The test's 1 ulp margin would hold a directed rounding's
 // error as well; rounding to nearest keeps the retries as rare as stated.)
+#include <cmath>
+#include <universal/number/posit/posit_word.hpp>
 #include <universal/number/posit/math/efloat_bridge.hpp>
 #include <universal/number/efloat/mathlib.hpp>
 
@@ -82,6 +91,36 @@ namespace sw { namespace universal {
 				W *= 2u;
 			}
 			return p;
+		}
+
+		// whether an approximation y of a function value, within 2^-44 of it relative, decides its posit
+		template<typename Posit>
+		inline bool decided(double y, Posit& p) {
+			const double size = std::fabs(y);
+			if (!(size > 1.0e-290 && size < 1.0e290)) return false;   // 0, subnormal, inf, NaN
+			const double margin = size * (1.0 / 17592186044416.0);    // 2^-44
+			p = Posit(y - margin);
+			return p == Posit(y + margin);
+		}
+
+		// the same, where approximation() returns f in double precision
+		template<typename Posit, typename Approximation, typename Function>
+		inline Posit evaluate(Approximation&& approximation, Function&& f, Saturation saturation) {
+			if constexpr (posit_word::fits_double<Posit::nbits, Posit::es>) {
+				const double y = static_cast<double>(approximation());
+				Posit p;
+				if (decided(y, p)) return p;
+				// a posit whose square is still a normal double: an inf is an overflow, and a 0 either an
+				// underflow, in a function that is never 0, or exact
+				if constexpr (posit_word::max_scale<Posit::nbits, Posit::es> <= 500) {
+					if (std::isinf(y) && saturation != Saturation::none) return Posit(y < 0.0 ? SpecificValue::maxneg : SpecificValue::maxpos);
+					if (y == 0.0) {
+						if (saturation != Saturation::both) return Posit(SpecificValue::zero);
+						return Posit(std::signbit(y) ? SpecificValue::minneg : SpecificValue::minpos);
+					}
+				}
+			}
+			return evaluate<Posit>(static_cast<Function&&>(f), saturation);
 		}
 
 		// x as an efloat that rounds at W bits: exact, since W is wider than the posit's significand

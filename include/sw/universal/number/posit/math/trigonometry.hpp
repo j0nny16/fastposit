@@ -8,7 +8,7 @@
 //
 // Correctly rounded at every nbits (#1855): computed by efloat's correctly rounded math library and
 // rounded once into the posit by posit_limbs::evaluate, which applies Ziv's test on the posit side.
-// No native floating-point type is involved, so the posit's whole precision and range hold.
+// The posit's whole precision and range hold. For nbits <= 32 a double answers first, where it can decide.
 // The argument reduction is efloat's, exact at any magnitude (Payne-Hanek), so sin(x) is correct for
 // every posit x. asin and acos of |x| > 1 are NaR.
 #include <math/constants/double_constants.hpp>  // posit.hpp users get d_pi and friends through here
@@ -21,7 +21,7 @@ namespace sw { namespace universal {
 	posit<nbits, es, bt> sin(posit<nbits, es, bt> x) {
 		using Posit = posit<nbits, es, bt>;
 		if (x.isnar()) return x;
-		return posit_limbs::evaluate<Posit>([&](unsigned W) { return sin(posit_limbs::argument(x, W)); });
+		return posit_limbs::evaluate<Posit>([&] { return std::sin(static_cast<double>(x)); }, [&](unsigned W) { return sin(posit_limbs::argument(x, W)); }, posit_limbs::Saturation::none);
 	}
 
 	// the cosine
@@ -29,7 +29,7 @@ namespace sw { namespace universal {
 	posit<nbits, es, bt> cos(posit<nbits, es, bt> x) {
 		using Posit = posit<nbits, es, bt>;
 		if (x.isnar()) return x;
-		return posit_limbs::evaluate<Posit>([&](unsigned W) { return cos(posit_limbs::argument(x, W)); });
+		return posit_limbs::evaluate<Posit>([&] { return std::cos(static_cast<double>(x)); }, [&](unsigned W) { return cos(posit_limbs::argument(x, W)); }, posit_limbs::Saturation::none);
 	}
 
 	// the tangent
@@ -37,7 +37,7 @@ namespace sw { namespace universal {
 	posit<nbits, es, bt> tan(posit<nbits, es, bt> x) {
 		using Posit = posit<nbits, es, bt>;
 		if (x.isnar()) return x;
-		return posit_limbs::evaluate<Posit>([&](unsigned W) { return tan(posit_limbs::argument(x, W)); });
+		return posit_limbs::evaluate<Posit>([&] { return std::tan(static_cast<double>(x)); }, [&](unsigned W) { return tan(posit_limbs::argument(x, W)); }, posit_limbs::Saturation::none);
 	}
 
 	// the arc sine, in [-pi/2, pi/2]
@@ -45,7 +45,7 @@ namespace sw { namespace universal {
 	posit<nbits, es, bt> asin(posit<nbits, es, bt> x) {
 		using Posit = posit<nbits, es, bt>;
 		if (x.isnar()) return x;
-		return posit_limbs::evaluate<Posit>([&](unsigned W) { return asin(posit_limbs::argument(x, W)); });
+		return posit_limbs::evaluate<Posit>([&] { return std::asin(static_cast<double>(x)); }, [&](unsigned W) { return asin(posit_limbs::argument(x, W)); }, posit_limbs::Saturation::none);
 	}
 
 	// the arc cosine, in [0, pi]
@@ -53,7 +53,7 @@ namespace sw { namespace universal {
 	posit<nbits, es, bt> acos(posit<nbits, es, bt> x) {
 		using Posit = posit<nbits, es, bt>;
 		if (x.isnar()) return x;
-		return posit_limbs::evaluate<Posit>([&](unsigned W) { return acos(posit_limbs::argument(x, W)); });
+		return posit_limbs::evaluate<Posit>([&] { return std::acos(static_cast<double>(x)); }, [&](unsigned W) { return acos(posit_limbs::argument(x, W)); }, posit_limbs::Saturation::none);
 	}
 
 	// the arc tangent, in (-pi/2, pi/2)
@@ -61,7 +61,7 @@ namespace sw { namespace universal {
 	posit<nbits, es, bt> atan(posit<nbits, es, bt> x) {
 		using Posit = posit<nbits, es, bt>;
 		if (x.isnar()) return x;
-		return posit_limbs::evaluate<Posit>([&](unsigned W) { return atan(posit_limbs::argument(x, W)); });
+		return posit_limbs::evaluate<Posit>([&] { return std::atan(static_cast<double>(x)); }, [&](unsigned W) { return atan(posit_limbs::argument(x, W)); }, posit_limbs::Saturation::none);
 	}
 
 	// the angle of the point (x, y), in [-pi, pi]; NaR in, NaR out
@@ -69,7 +69,7 @@ namespace sw { namespace universal {
 	posit<nbits, es, bt> atan2(posit<nbits, es, bt> y, posit<nbits, es, bt> x) {
 		using Posit = posit<nbits, es, bt>;
 		if (y.isnar() || x.isnar()) return Posit(SpecificValue::nar);
-		return posit_limbs::evaluate<Posit>([&](unsigned W) { return atan2(posit_limbs::argument(y, W), posit_limbs::argument(x, W)); });
+		return posit_limbs::evaluate<Posit>([&] { return std::atan2(static_cast<double>(y), static_cast<double>(x)); }, [&](unsigned W) { return atan2(posit_limbs::argument(y, W), posit_limbs::argument(x, W)); }, posit_limbs::Saturation::none);
 	}
 
 	// the cotangent: 1 / tan(x) of tan at 2W bits, divided at 2W and rounded to W, which stays within the
@@ -78,12 +78,12 @@ namespace sw { namespace universal {
 	posit<nbits, es, bt> cot(posit<nbits, es, bt> x) {
 		using Posit = posit<nbits, es, bt>;
 		if (x.isnar()) return x;
-		return posit_limbs::evaluate<Posit>([&](unsigned W) {
+		return posit_limbs::evaluate<Posit>([&] { return 1.0 / std::tan(static_cast<double>(x)); }, [&](unsigned W) {
 			const auto t = tan(posit_limbs::argument(x, 2u * W));
 			auto r = decltype(t)(1) / t;
 			r.set_precision(W);
 			return r;
-		});
+		}, posit_limbs::Saturation::none);
 	}
 
 	// the secant: 1 / cos(x) of cos at 2W bits, divided at 2W and rounded to W, which stays within the
@@ -92,12 +92,12 @@ namespace sw { namespace universal {
 	posit<nbits, es, bt> sec(posit<nbits, es, bt> x) {
 		using Posit = posit<nbits, es, bt>;
 		if (x.isnar()) return x;
-		return posit_limbs::evaluate<Posit>([&](unsigned W) {
+		return posit_limbs::evaluate<Posit>([&] { return 1.0 / std::cos(static_cast<double>(x)); }, [&](unsigned W) {
 			const auto t = cos(posit_limbs::argument(x, 2u * W));
 			auto r = decltype(t)(1) / t;
 			r.set_precision(W);
 			return r;
-		});
+		}, posit_limbs::Saturation::none);
 	}
 
 	// the cosecant: 1 / sin(x) of sin at 2W bits, divided at 2W and rounded to W, which stays within the
@@ -106,12 +106,12 @@ namespace sw { namespace universal {
 	posit<nbits, es, bt> csc(posit<nbits, es, bt> x) {
 		using Posit = posit<nbits, es, bt>;
 		if (x.isnar()) return x;
-		return posit_limbs::evaluate<Posit>([&](unsigned W) {
+		return posit_limbs::evaluate<Posit>([&] { return 1.0 / std::sin(static_cast<double>(x)); }, [&](unsigned W) {
 			const auto t = sin(posit_limbs::argument(x, 2u * W));
 			auto r = decltype(t)(1) / t;
 			r.set_precision(W);
 			return r;
-		});
+		}, posit_limbs::Saturation::none);
 	}
 
 }} // namespace sw::universal

@@ -8,7 +8,7 @@
 //
 // Correctly rounded at every nbits (#1855): computed by efloat's correctly rounded math library and
 // rounded once into the posit by posit_limbs::evaluate, which applies Ziv's test on the posit side.
-// No native floating-point type is involved, so the posit's whole precision and range hold.
+// The posit's whole precision and range hold. For nbits <= 32 a double answers first, where it can decide.
 #include <universal/number/posit/math/evaluate.hpp>
 
 namespace sw { namespace universal {
@@ -22,7 +22,7 @@ namespace sw { namespace universal {
 	posit<nbits, es, bt> exp(posit<nbits, es, bt> x) {
 		using Posit = posit<nbits, es, bt>;
 		if (x.isnar()) return x;
-		return posit_limbs::evaluate<Posit>([&](unsigned W) { return exp(posit_limbs::argument(x, W)); }, posit_limbs::Saturation::both);
+		return posit_limbs::evaluate<Posit>([&] { return std::exp(static_cast<double>(x)); }, [&](unsigned W) { return exp(posit_limbs::argument(x, W)); }, posit_limbs::Saturation::both);
 	}
 
 	// 2^x
@@ -30,7 +30,7 @@ namespace sw { namespace universal {
 	posit<nbits, es, bt> exp2(posit<nbits, es, bt> x) {
 		using Posit = posit<nbits, es, bt>;
 		if (x.isnar()) return x;
-		return posit_limbs::evaluate<Posit>([&](unsigned W) { return exp2(posit_limbs::argument(x, W)); }, posit_limbs::Saturation::both);
+		return posit_limbs::evaluate<Posit>([&] { return std::exp2(static_cast<double>(x)); }, [&](unsigned W) { return exp2(posit_limbs::argument(x, W)); }, posit_limbs::Saturation::both);
 	}
 
 	// 10^x
@@ -38,7 +38,7 @@ namespace sw { namespace universal {
 	posit<nbits, es, bt> exp10(posit<nbits, es, bt> x) {
 		using Posit = posit<nbits, es, bt>;
 		if (x.isnar()) return x;
-		return posit_limbs::evaluate<Posit>([&](unsigned W) { return exp10(posit_limbs::argument(x, W)); }, posit_limbs::Saturation::both);
+		return posit_limbs::evaluate<Posit>([&] { return std::pow(10.0, static_cast<double>(x)); }, [&](unsigned W) { return exp10(posit_limbs::argument(x, W)); }, posit_limbs::Saturation::both);
 	}
 
 	// e^x - 1, accurate for x near 0
@@ -47,7 +47,7 @@ namespace sw { namespace universal {
 		using Posit = posit<nbits, es, bt>;
 		if (x.isnar()) return x;
 		// expm1 > -1: only an overflow leaves the range
-		return posit_limbs::evaluate<Posit>([&](unsigned W) { return expm1(posit_limbs::argument(x, W)); }, posit_limbs::Saturation::overflow);
+		return posit_limbs::evaluate<Posit>([&] { return std::expm1(static_cast<double>(x)); }, [&](unsigned W) { return expm1(posit_limbs::argument(x, W)); }, posit_limbs::Saturation::overflow);
 	}
 
 }} // namespace sw::universal

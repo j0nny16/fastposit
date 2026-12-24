@@ -7,8 +7,8 @@
 // This file is part of the universal numbers project, which is released under an MIT Open Source license.
 //
 // Correctly rounded at every nbits (#1855): computed by efloat's correctly rounded pow and rounded once
-// into the posit by posit_limbs::evaluate, which applies Ziv's test on the posit side. No native
-// floating-point type is involved, so the posit's whole precision and range hold.
+// into the posit by posit_limbs::evaluate, which applies Ziv's test on the posit side, so the posit's
+// whole precision and range hold. For nbits <= 32 a double answers first, where it can decide.
 //
 // The special cases are IEEE-754's (pow(x, 0) = 1, pow(1, y) = 1, pow(0, y > 0) = 0), with NaR for
 // NaN: pow(0, y < 0) is a pole and a negative x to a non-integer y has no real value, both NaR, as is
@@ -24,7 +24,8 @@ namespace sw { namespace universal {
 		using Posit = posit<nbits, es, bt>;
 		if (x.isnar() || y.isnar()) return Posit(SpecificValue::nar);
 		const auto saturation = x.iszero() ? posit_limbs::Saturation::none : posit_limbs::Saturation::both;
-		return posit_limbs::evaluate<Posit>([&](unsigned W) { return pow(posit_limbs::argument(x, W), posit_limbs::argument(y, W)); }, saturation);
+		return posit_limbs::evaluate<Posit>([&] { return std::pow(static_cast<double>(x), static_cast<double>(y)); },
+			[&](unsigned W) { return pow(posit_limbs::argument(x, W), posit_limbs::argument(y, W)); }, saturation);
 	}
 
 	template<unsigned nbits, unsigned es, typename bt>
@@ -32,7 +33,8 @@ namespace sw { namespace universal {
 		using Posit = posit<nbits, es, bt>;
 		if (x.isnar()) return x;
 		const auto saturation = x.iszero() ? posit_limbs::Saturation::none : posit_limbs::Saturation::both;
-		return posit_limbs::evaluate<Posit>([&](unsigned W) { return pow(posit_limbs::argument(x, W), y); }, saturation);
+		return posit_limbs::evaluate<Posit>([&] { return std::pow(static_cast<double>(x), static_cast<double>(y)); },
+			[&](unsigned W) { return pow(posit_limbs::argument(x, W), y); }, saturation);
 	}
 
 	// y is a double, converted exactly; a NaN y gives NaR
@@ -41,7 +43,8 @@ namespace sw { namespace universal {
 		using Posit = posit<nbits, es, bt>;
 		if (x.isnar() || std::isnan(y)) return Posit(SpecificValue::nar);
 		const auto saturation = x.iszero() ? posit_limbs::Saturation::none : posit_limbs::Saturation::both;
-		return posit_limbs::evaluate<Posit>([&](unsigned W) { return pow(posit_limbs::argument(x, W), posit_limbs::efloat_for<nbits>(y)); }, saturation);
+		return posit_limbs::evaluate<Posit>([&] { return std::pow(static_cast<double>(x), y); },
+			[&](unsigned W) { return pow(posit_limbs::argument(x, W), posit_limbs::efloat_for<nbits>(y)); }, saturation);
 	}
 
 #ifndef UNIVERSAL_MATH_INTEGER_POWER_DEFINED

@@ -8,7 +8,7 @@
 //
 // Correctly rounded at every nbits (#1855): computed by efloat's correctly rounded math library and
 // rounded once into the posit by posit_limbs::evaluate, which applies Ziv's test on the posit side.
-// No native floating-point type is involved, so the posit's whole precision and range hold.
+// The posit's whole precision and range hold. For nbits <= 32 a double answers first, where it can decide.
 // sinh and cosh saturate past the posit's range; acosh of x < 1 and atanh of |x| > 1 are NaR, and
 // atanh(+-1), a pole, is NaR.
 #include <universal/number/posit/math/evaluate.hpp>
@@ -20,7 +20,7 @@ namespace sw { namespace universal {
 	posit<nbits, es, bt> sinh(posit<nbits, es, bt> x) {
 		using Posit = posit<nbits, es, bt>;
 		if (x.isnar()) return x;
-		return posit_limbs::evaluate<Posit>([&](unsigned W) { return sinh(posit_limbs::argument(x, W)); }, posit_limbs::Saturation::overflow);
+		return posit_limbs::evaluate<Posit>([&] { return std::sinh(static_cast<double>(x)); }, [&](unsigned W) { return sinh(posit_limbs::argument(x, W)); }, posit_limbs::Saturation::overflow);
 	}
 
 	// the hyperbolic cosine
@@ -28,7 +28,7 @@ namespace sw { namespace universal {
 	posit<nbits, es, bt> cosh(posit<nbits, es, bt> x) {
 		using Posit = posit<nbits, es, bt>;
 		if (x.isnar()) return x;
-		return posit_limbs::evaluate<Posit>([&](unsigned W) { return cosh(posit_limbs::argument(x, W)); }, posit_limbs::Saturation::overflow);
+		return posit_limbs::evaluate<Posit>([&] { return std::cosh(static_cast<double>(x)); }, [&](unsigned W) { return cosh(posit_limbs::argument(x, W)); }, posit_limbs::Saturation::overflow);
 	}
 
 	// the hyperbolic tangent
@@ -36,7 +36,7 @@ namespace sw { namespace universal {
 	posit<nbits, es, bt> tanh(posit<nbits, es, bt> x) {
 		using Posit = posit<nbits, es, bt>;
 		if (x.isnar()) return x;
-		return posit_limbs::evaluate<Posit>([&](unsigned W) { return tanh(posit_limbs::argument(x, W)); });
+		return posit_limbs::evaluate<Posit>([&] { return std::tanh(static_cast<double>(x)); }, [&](unsigned W) { return tanh(posit_limbs::argument(x, W)); }, posit_limbs::Saturation::none);
 	}
 
 	// the inverse hyperbolic sine
@@ -44,7 +44,7 @@ namespace sw { namespace universal {
 	posit<nbits, es, bt> asinh(posit<nbits, es, bt> x) {
 		using Posit = posit<nbits, es, bt>;
 		if (x.isnar()) return x;
-		return posit_limbs::evaluate<Posit>([&](unsigned W) { return asinh(posit_limbs::argument(x, W)); });
+		return posit_limbs::evaluate<Posit>([&] { return std::asinh(static_cast<double>(x)); }, [&](unsigned W) { return asinh(posit_limbs::argument(x, W)); }, posit_limbs::Saturation::none);
 	}
 
 	// the inverse hyperbolic cosine
@@ -52,7 +52,7 @@ namespace sw { namespace universal {
 	posit<nbits, es, bt> acosh(posit<nbits, es, bt> x) {
 		using Posit = posit<nbits, es, bt>;
 		if (x.isnar()) return x;
-		return posit_limbs::evaluate<Posit>([&](unsigned W) { return acosh(posit_limbs::argument(x, W)); });
+		return posit_limbs::evaluate<Posit>([&] { return std::acosh(static_cast<double>(x)); }, [&](unsigned W) { return acosh(posit_limbs::argument(x, W)); }, posit_limbs::Saturation::none);
 	}
 
 	// the inverse hyperbolic tangent
@@ -60,7 +60,7 @@ namespace sw { namespace universal {
 	posit<nbits, es, bt> atanh(posit<nbits, es, bt> x) {
 		using Posit = posit<nbits, es, bt>;
 		if (x.isnar()) return x;
-		return posit_limbs::evaluate<Posit>([&](unsigned W) { return atanh(posit_limbs::argument(x, W)); });
+		return posit_limbs::evaluate<Posit>([&] { return std::atanh(static_cast<double>(x)); }, [&](unsigned W) { return atanh(posit_limbs::argument(x, W)); }, posit_limbs::Saturation::none);
 	}
 
 }} // namespace sw::universal
