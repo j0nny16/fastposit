@@ -12,9 +12,11 @@
 // is a posit; for scale < 0, |x| < 1. floor, ceil and round then step the integer part by one in
 // magnitude, which is exact: either it stays in x's binade, where an ulp is at most 1, or it carries
 // to the power of two 2^(scale+1), which every posit in range represents. No posit arithmetic is
-// involved: the step is an addition on the encoding too.
+// involved: the step is an addition on the encoding too. Up to 32 bits a posit is a double, and the
+// processor rounds that to an integer sooner (native_functions.hpp).
 #include <cstddef>
 #include <universal/number/posit/posit_limbs.hpp>
+#include <universal/number/posit/math/native_functions.hpp>
 
 namespace sw { namespace universal {
 
@@ -69,36 +71,48 @@ namespace sw { namespace universal {
 	// Truncate value by rounding toward zero, returning the nearest integral value that is not larger in magnitude than x
 	template<unsigned nbits, unsigned es, typename bt>
 	posit<nbits,es,bt> trunc(posit<nbits,es,bt> x) {
-		if (x.iszero() || x.isnar()) return x;
-		const auto ip = posit_limbs::integer_part(x, false);
-		return ip.negative ? -ip.magnitude : ip.magnitude;
+		using Posit = posit<nbits, es, bt>;
+		return posit_functions::to_integer<posit_functions::direction::trunc>(x, [](Posit a) {
+			if (a.iszero() || a.isnar()) return a;
+			const auto ip = posit_limbs::integer_part(a, false);
+			return ip.negative ? -ip.magnitude : ip.magnitude;
+		});
 	}
 
 	// Round to nearest: returns the integral value that is nearest to x, with halfway cases rounded away from zero
 	template<unsigned nbits, unsigned es, typename bt>
 	posit<nbits,es,bt> round(posit<nbits,es,bt> x) {
-		if (x.iszero() || x.isnar()) return x;
-		const auto ip = posit_limbs::integer_part(x, true);
-		const posit<nbits, es, bt>& m = ip.half ? ip.up : ip.magnitude;
-		return ip.negative ? -m : m;
+		using Posit = posit<nbits, es, bt>;
+		return posit_functions::to_integer<posit_functions::direction::round>(x, [](Posit a) {
+			if (a.iszero() || a.isnar()) return a;
+			const auto ip = posit_limbs::integer_part(a, true);
+			const Posit& m = ip.half ? ip.up : ip.magnitude;
+			return ip.negative ? -m : m;
+		});
 	}
 
 	// Round x downward, returning the largest integral value that is not greater than x
 	template<unsigned nbits, unsigned es, typename bt>
 	posit<nbits,es,bt> floor(posit<nbits,es,bt> x) {
-		if (x.iszero() || x.isnar()) return x;
-		const auto ip = posit_limbs::integer_part(x, x.isneg());
-		if (!ip.negative) return ip.magnitude;
-		return -(ip.fraction ? ip.up : ip.magnitude);
+		using Posit = posit<nbits, es, bt>;
+		return posit_functions::to_integer<posit_functions::direction::floor>(x, [](Posit a) {
+			if (a.iszero() || a.isnar()) return a;
+			const auto ip = posit_limbs::integer_part(a, a.isneg());
+			if (!ip.negative) return ip.magnitude;
+			return -(ip.fraction ? ip.up : ip.magnitude);
+		});
 	}
 
 	// Round x upward, returning the smallest integral value that is greater than x
 	template<unsigned nbits, unsigned es, typename bt>
 	posit<nbits,es,bt> ceil(posit<nbits,es,bt> x) {
-		if (x.iszero() || x.isnar()) return x;
-		const auto ip = posit_limbs::integer_part(x, !x.isneg());
-		if (ip.negative) return -ip.magnitude;
-		return ip.fraction ? ip.up : ip.magnitude;
+		using Posit = posit<nbits, es, bt>;
+		return posit_functions::to_integer<posit_functions::direction::ceil>(x, [](Posit a) {
+			if (a.iszero() || a.isnar()) return a;
+			const auto ip = posit_limbs::integer_part(a, !a.isneg());
+			if (ip.negative) return -ip.magnitude;
+			return ip.fraction ? ip.up : ip.magnitude;
+		});
 	}
 
 }} // namespace sw::universal

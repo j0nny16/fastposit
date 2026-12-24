@@ -19,48 +19,60 @@ namespace sw { namespace universal {
 	template<unsigned nbits, unsigned es, typename bt>
 	posit<nbits, es, bt> sinh(posit<nbits, es, bt> x) {
 		using Posit = posit<nbits, es, bt>;
-		if (x.isnar()) return x;
-		return posit_limbs::evaluate<Posit>([&] { return std::sinh(static_cast<double>(x)); }, [&](unsigned W) { return sinh(posit_limbs::argument(x, W)); }, posit_limbs::Saturation::overflow);
+		return posit_functions::evaluate<posit_functions::function::sinh>(x, [](Posit a) {
+			if (a.isnar()) return a;
+			return posit_limbs::evaluate<Posit>([&] { return std::sinh(static_cast<double>(a)); }, [&](unsigned W) { return sinh(posit_limbs::argument(a, W)); }, posit_limbs::Saturation::overflow);
+		});
 	}
 
 	// the hyperbolic cosine
 	template<unsigned nbits, unsigned es, typename bt>
 	posit<nbits, es, bt> cosh(posit<nbits, es, bt> x) {
 		using Posit = posit<nbits, es, bt>;
-		if (x.isnar()) return x;
-		return posit_limbs::evaluate<Posit>([&] { return std::cosh(static_cast<double>(x)); }, [&](unsigned W) { return cosh(posit_limbs::argument(x, W)); }, posit_limbs::Saturation::overflow);
+		return posit_functions::evaluate<posit_functions::function::cosh>(x, [](Posit a) {
+			if (a.isnar()) return a;
+			return posit_limbs::evaluate<Posit>([&] { return std::cosh(static_cast<double>(a)); }, [&](unsigned W) { return cosh(posit_limbs::argument(a, W)); }, posit_limbs::Saturation::overflow);
+		});
 	}
 
 	// the hyperbolic tangent
 	template<unsigned nbits, unsigned es, typename bt>
 	posit<nbits, es, bt> tanh(posit<nbits, es, bt> x) {
 		using Posit = posit<nbits, es, bt>;
-		if (x.isnar()) return x;
-		return posit_limbs::evaluate<Posit>([&] { return std::tanh(static_cast<double>(x)); }, [&](unsigned W) { return tanh(posit_limbs::argument(x, W)); }, posit_limbs::Saturation::none);
+		return posit_functions::evaluate<posit_functions::function::tanh>(x, [](Posit a) {
+			if (a.isnar()) return a;
+			return posit_limbs::evaluate<Posit>([&] { return std::tanh(static_cast<double>(a)); }, [&](unsigned W) { return tanh(posit_limbs::argument(a, W)); }, posit_limbs::Saturation::none);
+		});
 	}
 
 	// the inverse hyperbolic sine
 	template<unsigned nbits, unsigned es, typename bt>
 	posit<nbits, es, bt> asinh(posit<nbits, es, bt> x) {
 		using Posit = posit<nbits, es, bt>;
-		if (x.isnar()) return x;
-		return posit_limbs::evaluate<Posit>([&] { return std::asinh(static_cast<double>(x)); }, [&](unsigned W) { return asinh(posit_limbs::argument(x, W)); }, posit_limbs::Saturation::none);
+		return posit_functions::evaluate<posit_functions::function::asinh>(x, [](Posit a) {
+			if (a.isnar()) return a;
+			return posit_limbs::evaluate<Posit>([&] { return std::asinh(static_cast<double>(a)); }, [&](unsigned W) { return asinh(posit_limbs::argument(a, W)); }, posit_limbs::Saturation::none);
+		});
 	}
 
 	// the inverse hyperbolic cosine
 	template<unsigned nbits, unsigned es, typename bt>
 	posit<nbits, es, bt> acosh(posit<nbits, es, bt> x) {
 		using Posit = posit<nbits, es, bt>;
-		if (x.isnar()) return x;
-		return posit_limbs::evaluate<Posit>([&] { return std::acosh(static_cast<double>(x)); }, [&](unsigned W) { return acosh(posit_limbs::argument(x, W)); }, posit_limbs::Saturation::none);
+		return posit_functions::evaluate<posit_functions::function::acosh>(x, [](Posit a) {
+			if (a.isnar()) return a;
+			return posit_limbs::evaluate<Posit>([&] { return std::acosh(static_cast<double>(a)); }, [&](unsigned W) { return acosh(posit_limbs::argument(a, W)); }, posit_limbs::Saturation::none);
+		});
 	}
 
 	// the inverse hyperbolic tangent
 	template<unsigned nbits, unsigned es, typename bt>
 	posit<nbits, es, bt> atanh(posit<nbits, es, bt> x) {
 		using Posit = posit<nbits, es, bt>;
-		if (x.isnar()) return x;
-		return posit_limbs::evaluate<Posit>([&] { return std::atanh(static_cast<double>(x)); }, [&](unsigned W) { return atanh(posit_limbs::argument(x, W)); }, posit_limbs::Saturation::none);
+		return posit_functions::evaluate<posit_functions::function::atanh>(x, [](Posit a) {
+			if (a.isnar()) return a;
+			return posit_limbs::evaluate<Posit>([&] { return std::atanh(static_cast<double>(a)); }, [&](unsigned W) { return atanh(posit_limbs::argument(a, W)); }, posit_limbs::Saturation::none);
+		});
 	}
 
 }} // namespace sw::universal
