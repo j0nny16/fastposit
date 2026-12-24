@@ -313,6 +313,20 @@ namespace sw { namespace universal { namespace posit_batch {
 			if constexpr (parts == 1u) store_encodings<nbits>(p, encode_ps<nbits, es>(v[0]));
 			else store_encodings<nbits>(p, encode_pd<nbits, es>(v[0], v[1]));
 		}
+		/// eight native numbers from and to memory
+		POSIT_AVX2_INLINE static eight from(const typename L::Real* p) noexcept {
+			if constexpr (parts == 1u) return { { L::load(p) } };
+			else return { { L::load(p), L::load(p + L::W) } };
+		}
+		POSIT_AVX2_INLINE void to(typename L::Real* p) const noexcept {
+			L::store(p, v[0]);
+			if constexpr (parts == 2u) L::store(p + L::W, v[1]);
+		}
+		POSIT_AVX2_INLINE eight_doubles magnitudes() const noexcept {
+			const __m256d sign = _mm256_set1_pd(-0.0);
+			if constexpr (parts == 1u) return { _mm256_andnot_pd(sign, _mm256_cvtps_pd(_mm256_castps256_ps128(v[0]))), _mm256_andnot_pd(sign, _mm256_cvtps_pd(_mm256_extractf128_ps(v[0], 1))) };
+			else return { _mm256_andnot_pd(sign, v[0]), _mm256_andnot_pd(sign, v[1]) };
+		}
 	};
 
 #endif // POSIT_BATCH_AVX2

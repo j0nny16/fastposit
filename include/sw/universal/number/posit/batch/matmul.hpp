@@ -29,31 +29,44 @@ namespace sw { namespace universal { namespace posit_batch {
 #if POSIT_BATCH_AVX2
 		if constexpr (vectorizable<nbits, es, bt>) {
 			if (available()) {
-				buffer<double> x(rows * K), y(columns * K), addend(columns);
-				const auto decode_all = [K](const matrix_view<Posit>& m, bool transposed, std::size_t n, double* to) {
-					const std::ptrdiff_t outer = transposed ? m.column_step : m.row_step, inner = transposed ? m.row_step : m.column_step;
-					std::vector<Posit> line(inner == 1 ? 0u : K);
-					double largest = 0.0;
-					for (std::size_t i = 0; i < n; ++i) {
-						const Posit* from = m.data + std::ptrdiff_t(i) * outer;
-						if (inner != 1) {
-							for (std::size_t k = 0; k < K; ++k) line[k] = from[std::ptrdiff_t(k) * inner];
-							from = line.data();
-						}
-						const double top = decode(from, K, to + i * K);
-						if (top > largest) largest = top;
+				// the range of a matrix, line by line along the direction in which it is stored
+				const auto range_of = [](const matrix_view<Posit>& m, std::size_t height, std::size_t width) {
+					const bool by_rows = m.column_step == 1 || m.row_step != 1;
+					const std::size_t outer = by_rows ? height : width, inner = by_rows ? width : height;
+					const std::ptrdiff_t next = by_rows ? m.row_step : m.column_step, step = by_rows ? m.column_step : m.row_step;
+					std::vector<Posit> line(step == 1 ? 0u : inner);
+					extent range;
+					for (std::size_t i = 0; i < outer; ++i) {
+						const Posit* from = m.data + std::ptrdiff_t(i) * next;
+						if (step != 1) { for (std::size_t k = 0; k < inner; ++k) line[k] = from[std::ptrdiff_t(k) * step]; from = line.data(); }
+						range = join(range, extent_of(from, inner));
 					}
-					return largest;
+					return range;
 				};
-				const double largest = decode_all(a, false, rows, x.data());
-				decode_all(b, true, columns, y.data());
-				if (c != nullptr) decode(c, columns, addend.data());
-				std::vector<std::ptrdiff_t> line(rows > columns ? rows : columns), column(K), out_row(rows);
-				for (std::size_t i = 0; i < line.size(); ++i) line[i] = std::ptrdiff_t(i * K);
-				for (std::size_t k = 0; k < K; ++k) column[k] = std::ptrdiff_t(k);
-				for (std::size_t i = 0; i < rows; ++i) out_row[i] = std::ptrdiff_t(i * out_step);
-				const products<nbits, es, bt, double> p({ y.data(), line.data(), column.data() }, columns, K, c != nullptr ? addend.data() : nullptr);
-				p.run({ x.data(), line.data(), column.data() }, largest, 0, rows, out, out_row.data(), 1);
+				const extent range_a = range_of(a, rows, K), range_b = range_of(b, K, columns);
+				std::vector<std::ptrdiff_t> a_row(rows), a_column(K), b_row(columns), b_column(K), out_row(rows);
+				for (std::size_t i = 0; i < rows; ++i) { a_row[i] = std::ptrdiff_t(i * K); out_row[i] = std::ptrdiff_t(i * out_step); }
+				for (std::size_t k = 0; k < K; ++k) { a_column[k] = std::ptrdiff_t(k); b_column[k] = std::ptrdiff_t(k) * b.row_step; }
+				for (std::size_t j = 0; j < columns; ++j) b_row[j] = std::ptrdiff_t(j) * b.column_step;
+				const auto run = [&](auto real) {
+					using Real = decltype(real);
+					buffer<Real> x(rows * K);
+					std::vector<Posit> line(a.column_step == 1 ? 0u : K);
+					for (std::size_t i = 0; i < rows; ++i) {
+						const Posit* from = a.data + std::ptrdiff_t(i) * a.row_step;
+						if (a.column_step != 1) { for (std::size_t k = 0; k < K; ++k) line[k] = from[std::ptrdiff_t(k) * a.column_step]; from = line.data(); }
+						decode(from, K, x.data() + i * K);
+					}
+					const operand<Real> A{ x.data(), a_row.data(), a_column.data() };
+					const operand<Posit> B{ b.data, b_row.data(), b_column.data() };
+					if (rows <= 256u) multiply(A, range_a, rows, B, range_b, columns, K, c, destination<Posit>{ out, out_row.data(), 1 });
+					else products<nbits, es, bt, Real>(B, range_b, columns, K, c).run(A, range_a, 0, rows, { out, out_row.data(), 1 });
+				};
+				if constexpr (nbits == 8u) {
+					// twice as many sums at a time, if floats hold them exactly
+					if (exact<float>(range_a, range_b, K, c != nullptr ? extent_of(c, columns) : extent{})) { run(float()); return; }
+				}
+				run(double());
 				return;
 			}
 		}
