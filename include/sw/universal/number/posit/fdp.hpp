@@ -13,6 +13,7 @@
 #include <vector>
 #include <cassert>
 #include <universal/number/quire/quire.hpp>  // generalized quire
+#include <universal/number/posit/posit_word.hpp>
 
 namespace sw { namespace universal {
 
@@ -27,6 +28,19 @@ template<unsigned nbits, unsigned es, typename bt>
 blocktriple<posit<nbits, es, bt>::fbits, BlockTripleOperator::MUL, bt>
 quire_mul(const posit<nbits, es, bt>& lhs, const posit<nbits, es, bt>& rhs) {
 	constexpr unsigned fbits = posit<nbits, es, bt>::fbits;
+	if constexpr (posit_word::supported<nbits, es>) {
+		using namespace posit_word;
+		blocktriple<fbits, BlockTripleOperator::MUL, bt> product;
+		const word x = lhs.encoding(), y = rhs.encoding();
+		if (special<nbits>(x) || special<nbits>(y)) [[unlikely]] {
+			if (x != 0u && y != 0u) product.setnan();   // a zero operand makes the product zero, as below
+			return product;
+		}
+		const magnitude a = decode_magnitude<nbits, es>(x), b = decode_magnitude<nbits, es>(y);
+		// the hidden bit sits at bit fbits of either significand, so the product has 2 fbits + 2 <= 60 bits
+		product.set(a.negative != b.negative, static_cast<int>(a.scale + b.scale), (a.m >> (62u - fbits)) * (b.m >> (62u - fbits)));
+		return product;
+	}
 	blocktriple<fbits, BlockTripleOperator::MUL, bt> a, b, product;
 
 	if (lhs.iszero() || rhs.iszero()) return product;  // product is zero
@@ -72,6 +86,14 @@ quire_resolve(const quire<posit<nbits, es, bt>, capacity, LimbType>& q) {
 	}
 
 	int s = q.scale();
+	if constexpr (posit_word::supported<nbits, es>) {
+		// one word at the leading bit decides, with a sticky bit for all below it
+		std::uint64_t m;
+		bool sticky;
+		q.leading_bits(s, m, sticky);
+		result.setbits(posit_word::from_fields<nbits, es>(q.sign(), s, (m << 1) | std::uint64_t(sticky)));
+		return result;
+	}
 	constexpr unsigned qrange = quire_traits<Scalar>::range;
 	constexpr unsigned rp = quire_traits<Scalar>::radix_point;
 

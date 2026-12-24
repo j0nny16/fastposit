@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: MIT
 //
 // This file is part of the universal numbers project, which is released under an MIT Open Source license.
+#include <bit>          // std::countl_zero
 #include <cstdint>      // the fixed-width integer types
 #include <universal/utility/exceptions.hpp>  // throw_or_abort (#1925)
 #include <cmath>        // std::ldexp
@@ -272,6 +273,10 @@ public:
 			return *this;
 		}
 #endif
+		if constexpr (blocktriple<fbits, op, bt>::bfbits <= 64u) {
+			accumulate(rhs.significand_ull(), accu_base_offset(rhs), rhs.sign());
+			return *this;
+		}
 		if (_sign == rhs.sign()) {
 			add_blocktriple(rhs);
 		}
@@ -444,6 +449,14 @@ public:
 		const std::uint64_t limb = static_cast<std::uint64_t>(_accu.block(top));
 		const std::uint64_t mask = (low == 63) ? ~std::uint64_t(0) : ((std::uint64_t(1) << (low + 1)) - 1u);
 		return (limb & mask) != 0;
+	}
+
+	/// The leading 64 bits of the nonzero accumulator, its leading bit at bit 63, and whether
+	/// any bit below them is set. s is the scale of the leading bit, scale().
+	void leading_bits(int s, std::uint64_t& m, bool& sticky) const {
+		const int top = s + static_cast<int>(radix_point);
+		m = window64(top - 63);
+		sticky = (top - 64 >= 0) && anyAfter(static_cast<unsigned>(top - 64));
 	}
 
 	// ////////////////////////////////////////////////////////////////=
@@ -695,14 +708,6 @@ private:
 		setinf(negative);
 	}
 
-	/// The leading 64 bits of the nonzero accumulator, its leading bit at bit 63, and whether
-	/// any bit below them is set. s is the scale of the leading bit.
-	void leading_bits(int s, std::uint64_t& m, bool& sticky) const {
-		const int top = s + static_cast<int>(radix_point);
-		m = window64(top - 63);
-		sticky = (top - 64 >= 0) && anyAfter(static_cast<unsigned>(top - 64));
-	}
-
 	static constexpr unsigned bitsInLimb = static_cast<unsigned>(sizeof(LimbType) * 8u);
 
 	/// Accumulator bits pos .. pos + 63 as bits 0 .. 63, read limb by limb (#2107); a bit
@@ -725,11 +730,8 @@ private:
 	/// The index of the accumulator's leading set bit, or -1 for zero, read limb by limb
 	int msb_index_of_accumulator() const noexcept {
 		for (unsigned b = accumulator_type::nrBlocks; b-- > 0;) {
-			std::uint64_t limb = static_cast<std::uint64_t>(_accu.block(b));
-			if (limb == 0) continue;
-			int i = -1;
-			while (limb != 0) { limb >>= 1; ++i; }
-			return static_cast<int>(b * bitsInLimb) + i;
+			const std::uint64_t limb = static_cast<std::uint64_t>(_accu.block(b));
+			if (limb != 0) return static_cast<int>(b * bitsInLimb) + 63 - std::countl_zero(limb);
 		}
 		return -1;
 	}
@@ -782,6 +784,10 @@ private:
 	static int leading_scale(const blocktriple<fbits, op, bt>& v) {
 		constexpr unsigned bfbits = blocktriple<fbits, op, bt>::bfbits;
 		constexpr int bt_radix = blocktriple<fbits, op, bt>::radix;
+		if constexpr (bfbits <= 64u) {
+			const std::uint64_t m = v.significand_ull();
+			return (m != 0) ? v.scale() + 63 - std::countl_zero(m) - bt_radix : v.scale();
+		}
 		for (unsigned i = bfbits; i-- > 0;) {
 			if (v.test(i)) return v.scale() + static_cast<int>(i) - bt_radix;
 		}
@@ -807,6 +813,32 @@ private:
 	static int accu_base_offset(const blocktriple<fbits, op, bt>& v) {
 		constexpr int bt_radix = blocktriple<fbits, op, bt>::radix;
 		return static_cast<int>(radix_point) + v.scale() - bt_radix;
+	}
+
+	/// Add (-1)^negative * m * 2^(position - radix_point) to the finite sum: the path of every operand
+	/// whose significand fits a word. The leading bit of m lies inside the accumulator; bits that would
+	/// fall below its bit 0 are dropped, as scatter_to_accumulator drops them.
+	void accumulate(std::uint64_t m, int position, bool negative) {
+		if (position < 0) {
+			m = (position > -64) ? m >> -position : 0;
+			position = 0;
+		}
+		const unsigned at = static_cast<unsigned>(position);
+		const bool subtract = (_sign != negative);
+		if (_accu.add_word(m, at, subtract)) [[unlikely]] {
+			if (!subtract) { record_overflow(); return; }
+			// |m| was the larger magnitude: the difference wrapped, so take its two's complement
+			bool carry = true;
+			for (unsigned b = 0; b < accumulator_type::nrBlocks; ++b) {
+				const LimbType limb = static_cast<LimbType>(static_cast<LimbType>(~_accu.block(b)) + (carry ? 1u : 0u));
+				carry = carry && (limb == 0);
+				_accu.setblock(b, limb);
+			}
+			_sign = negative;
+		}
+		else if (subtract && _accu.block(at / bitsInLimb) == 0 && _accu.none()) [[unlikely]] {
+			_sign = false;   // equal magnitudes: a zero sum is positive
+		}
 	}
 
 	/// Scatter a blocktriple's significand bits into a temporary accumulator
