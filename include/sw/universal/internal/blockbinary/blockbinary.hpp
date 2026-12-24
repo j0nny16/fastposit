@@ -14,6 +14,7 @@
 #include <type_traits>
 #include <universal/number/shared/specific_value_encoding.hpp>
 #include <universal/internal/blocktype/carry.hpp>
+#include <universal/internal/blocktype/word_storage.hpp>
 #include <universal/internal/blocktype/limb_division.hpp>   // limb::divide, behind longdivision (#1744)
 
 #include <universal/internal/bit_manipulation.hpp>
@@ -114,6 +115,13 @@ public:
 	static constexpr unsigned maxShift = (0 == nbits ? 0 : (nrBlocks* bitsInBlock - nbits)); // protect the shift that is >= sizeof(bt)
 	static constexpr bt       MSU_MASK = (0 == nbits ? bt(0) : (ALL_ONES >> maxShift));      // the other side of this protection
 	static constexpr bt       SIGN_BIT_MASK = (0 == nbits ? bt(0) : (bt(bt(1) << ((nbits - 1ull) % bitsInBlock))));
+
+	// whether the blocks are moved as native integers instead of one by one (word_storage.hpp), and the
+	// smallest signed integer that holds them
+	static constexpr bool isWordSized = (nbits > 0u) && blocks_fit_word<bt, nrBlocks>;
+	static constexpr unsigned bytesInStorage = static_cast<unsigned>(sizeof(bt)) * nrBlocks;
+	using SignedWord = std::conditional_t<bytesInStorage == 1u, std::int8_t, std::conditional_t<bytesInStorage == 2u, std::int16_t,
+		std::conditional_t<bytesInStorage <= 4u, std::int32_t, std::int64_t>>>;
 
 	// uint64_t multi-block arithmetic is supported via carry-detection intrinsics (see carry.hpp)
 	static_assert(bitsInBlock <= 64, "storage unit for block arithmetic needs to be one of [uint8_t | uint16_t | uint32_t | uint64_t]");
@@ -640,6 +648,29 @@ public:
 	}
 
 
+	/// Add value * 2^position to this unsigned number, or subtract it, in place. Returns true when the
+	/// result is past the nbits, by a carry or a borrow, and has wrapped. Every set bit of value must land
+	/// below nbits. Only the blocks that value covers are touched, and those a carry or a borrow runs
+	/// through; the sign does not decide a branch, as it follows no pattern in a sum of products.
+	constexpr bool add_word(std::uint64_t value, unsigned position, bool subtract) noexcept {
+		static_assert(NumberType == BinaryNumberType::Unsigned, "add_word works on a magnitude");
+		constexpr unsigned window = 1u + (63u + bitsInBlock - 1u) / bitsInBlock;   // the blocks 64 bits can touch
+		const unsigned offset = position % bitsInBlock;
+		const bt complement = subtract ? ALL_ONES : bt(0);     // a - b = a + ~b + 1
+		const bt settled    = bt(subtract ? 1 : 0);            // the carry that leaves the blocks above alone
+		bt carry = settled;
+		unsigned i = position / bitsInBlock;
+		for (unsigned k = 0; k < window && i < nrBlocks; ++k, ++i) {
+			// shifted in two steps: the distance runs from 1 to 64
+			const bt part = (k == 0u) ? bt(value << offset) : bt((value >> 1u) >> (k * bitsInBlock - offset - 1u));
+			_block[i] = add_with_carry(_block[i], bt(part ^ complement), carry);
+		}
+		for (; carry != settled && i < nrBlocks; ++i) _block[i] = add_with_carry(_block[i], complement, carry);
+		const bool past = (_block[MSU] & bt(~MSU_MASK)) != 0;   // for a borrow as well: it sets every bit up there
+		_block[MSU] &= MSU_MASK;
+		return past || carry != settled;
+	}
+
 	///////////////////////////////////////////////////////////////////
 	///                  modifiers
 
@@ -696,6 +727,11 @@ public:
 		}
 	}
 	constexpr void setbits(uint64_t value) noexcept {
+		if constexpr (isWordSized) {
+			if constexpr (nbits < 64) value &= (uint64_t(1) << nbits) - 1u;   // null the bits outside of nbits
+			store_blocks(_block, value);
+			return;
+		}
 		if constexpr (1 == nrBlocks) {
 			_block[0] = value & storageMask;
 		}
@@ -815,6 +851,7 @@ public:
 		return true;
 	}
 	constexpr bool any() const noexcept {
+		if constexpr (isWordSized) return to_ull() != 0u;
 		if constexpr (nrBlocks > 1) for (unsigned i = 0; i < nrBlocks - 1; ++i) if (_block[i] != 0) return true;
 		if (_block[MSU] & MSU_MASK) return true;
 		return false;
@@ -826,6 +863,7 @@ public:
 	}
 
 	constexpr bool none() const noexcept {
+		if constexpr (isWordSized) return to_ull() == 0u;
 		if constexpr (nrBlocks > 1) for (unsigned i = 0; i < nrBlocks - 1; ++i) if (_block[i] != 0) return false;
 		if (_block[MSU] & MSU_MASK) return false;
 		return true;
@@ -943,6 +981,11 @@ public:
 	}
 	// the low min(nbits, 64) bits as they are stored, not sign-extended, gathered a block at a time
 	constexpr uint64_t to_ull() const {
+		if constexpr (isWordSized) {
+			const uint64_t raw = load_blocks(_block);
+			if constexpr (nbits < 64) return raw & ((uint64_t(1) << nbits) - 1u);
+			else return raw;
+		}
 		uint64_t ull{ 0 };
 		for (unsigned i = 0; i < nrBlocks && i * bitsInBlock < 64u; ++i) {
 			ull |= static_cast<uint64_t>(_block[i]) << (i * bitsInBlock);
@@ -988,6 +1031,21 @@ protected:
 	// none
 
 private:
+	// a + b + carry of blocks: the sum, and in carry, 0 or 1 before and after, what leaves it
+	static constexpr bt add_with_carry(bt a, bt b, bt& carry) noexcept {
+		if constexpr (bitsInBlock < 64u) {
+			const std::uint64_t sum = std::uint64_t(a) + b + carry;
+			carry = bt(sum >> bitsInBlock);
+			return bt(sum);
+		}
+		else {
+			const bt partial = a + b;
+			const bt sum = partial + carry;
+			carry = bt(bt(partial < a) | bt(sum < partial));
+			return sum;
+		}
+	}
+
 	bt _block[nrBlocks];
 
 	//////////////////////////////////////////////////////////////////////////////
@@ -1013,6 +1071,7 @@ private:
 
 template<unsigned N, typename B, BinaryNumberType T>
 constexpr bool operator==(const blockbinary<N, B, T>& lhs, const blockbinary<N, B, T>& rhs) {
+	if constexpr (blockbinary<N, B, T>::isWordSized) return load_blocks(lhs._block) == load_blocks(rhs._block);
 	for (unsigned i = 0; i < lhs.nrBlocks; ++i) {
 		if (lhs._block[i] != rhs._block[i]) {
 			return false;
@@ -1026,6 +1085,16 @@ constexpr bool operator!=(const blockbinary<N, B, T>& lhs, const blockbinary<N, 
 }
 template<unsigned N, typename B, BinaryNumberType T>
 constexpr bool operator<(const blockbinary<N, B, T>& lhs, const blockbinary<N, B, T>& rhs) {
+	if constexpr (blockbinary<N, B, T>::isWordSized) {   // one native comparison
+		if constexpr (T == BinaryNumberType::Unsigned) {
+			return lhs.to_ull() < rhs.to_ull();
+		}
+		else {   // with the sign bit on top of the word
+			using Word = typename blockbinary<N, B, T>::SignedWord;
+			constexpr unsigned up = 8u * static_cast<unsigned>(sizeof(Word)) - N;
+			return static_cast<Word>(lhs.to_ull() << up) < static_cast<Word>(rhs.to_ull() << up);
+		}
+	}
 	if constexpr (T == BinaryNumberType::Unsigned) {
 		// magnitude order: the most significant block that differs decides
 		for (unsigned i = blockbinary<N, B, T>::nrBlocks; i > 0; --i) {

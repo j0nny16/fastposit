@@ -16,6 +16,7 @@
 #include <universal/internal/blocktype/carry.hpp>
 #include <universal/internal/blocktype/limb_division.hpp>
 #include <universal/internal/blocktype/limb_multiplication.hpp>
+#include <universal/internal/blocktype/word_storage.hpp>
 
 /*
    The fraction bits in a floating-point representation benefit from different
@@ -462,6 +463,11 @@ public:
 	}
 	constexpr void setbits(uint64_t value) noexcept {
 		// radixPoint needs to be set, either using the constructor or the setradix() function
+		if constexpr (blocks_fit_word<bt, nrBlocks>) {
+			if constexpr (nbits < 64) value &= (uint64_t(1) << nbits) - 1u;   // no bits above nbits
+			store_blocks(_block, value);
+			return;
+		}
 		if constexpr (1 == nrBlocks) {
 			_block[0] = value & storageMask;
 		}
@@ -560,6 +566,11 @@ public:
 	}
 	template <size_t... I>
 	constexpr uint64_t significand_ull(std::index_sequence<I...> = {}) const noexcept {
+		if constexpr (sizeof...(I) == 0 && blocks_fit_word<bt, nrBlocks>) {
+			const uint64_t bits = load_blocks(_block);
+			if constexpr (nbits < 64) return bits & ((uint64_t(1) << nbits) - 1u);
+			else return bits;
+		}
 		uint64_t raw{};
 		raw = _block[MSU];
 		raw &= MSU_MASK;
