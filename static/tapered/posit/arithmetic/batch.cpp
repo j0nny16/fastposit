@@ -130,6 +130,12 @@ namespace {
 				}
 			}
 			nrOfFailedTests += Compare("a b + c", r, reference, reportTestCases);
+
+			// one row times one column, and times itself
+			quire<Posit> q, square;
+			for (std::size_t k = 0; k < K; ++k) { q += quire_mul(a[k], b[k * columns]); square += quire_mul(a[k], a[k]); }
+			nrOfFailedTests += Compare<Posit>("fdp", { posit_batch::fdp(K, a.data(), 1, b.data(), columns), posit_batch::fdp(K, a.data(), a.data()) },
+			                                  { quire_resolve(q), quire_resolve(square) }, reportTestCases);
 		}
 		return nrOfFailedTests;
 	}

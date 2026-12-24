@@ -71,4 +71,20 @@ namespace sw { namespace universal { namespace posit_batch {
 
 #endif // POSIT_BATCH_AVX2
 
+	/// the sum of a[i inca] b[i incb] over i < n, rounded once: fdp for posits in memory
+	template<unsigned nbits, unsigned es, typename bt>
+	inline posit<nbits, es, bt> fdp(std::size_t n, const posit<nbits, es, bt>* a, std::size_t inca, const posit<nbits, es, bt>* b, std::size_t incb) {
+#if POSIT_BATCH_AVX2
+		if constexpr (vectorizable<nbits, es, bt>) {
+			posit<nbits, es, bt> result;
+			if (n >= 4u && available() && dot(n, a, inca, b, incb, result)) return result;
+		}
+#endif
+		quire<posit<nbits, es, bt>> q;
+		for (std::size_t i = 0; i < n; ++i) q += quire_mul(a[i * inca], b[i * incb]);
+		return quire_resolve(q);
+	}
+	template<unsigned nbits, unsigned es, typename bt>
+	inline posit<nbits, es, bt> fdp(std::size_t n, const posit<nbits, es, bt>* a, const posit<nbits, es, bt>* b) { return fdp(n, a, 1u, b, 1u); }
+
 }}} // namespace sw::universal::posit_batch

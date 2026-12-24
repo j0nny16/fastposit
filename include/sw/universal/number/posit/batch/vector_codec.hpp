@@ -199,7 +199,8 @@ namespace sw { namespace universal { namespace posit_batch {
 			return _mm256_permute4x64_epi64(r, 0xD8);
 		}
 		else {
-			return _mm256_inserti128_si256(_mm256_castsi128_si256(encode_four<nbits, es>(lo)), encode_four<nbits, es>(hi), 1);
+			const __m128i below = encode_four<nbits, es>(lo), above = encode_four<nbits, es>(hi);
+			return _mm256_inserti128_si256(_mm256_castsi128_si256(below), above, 1);
 		}
 	}
 
