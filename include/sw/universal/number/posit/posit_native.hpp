@@ -28,6 +28,9 @@
 // rounding innocuous?, 1995). Beyond, and for fused operations, each operation checks for the one harmful case, a double
 // halfway between two posits that is not exact.
 //
+// Up to 8 bits a whole operation is one lookup: 64 kB hold all results of an addition. The first use of an operation
+// fills its table.
+//
 // This code needs doubles that are evaluated as written, in the rounding mode to nearest. It is not used in constant
 // expressions, and not at all where a compiler flag or the processor changes the arithmetic of doubles.
 #include <bit>
@@ -43,6 +46,10 @@
 #if !defined(POSIT_NATIVE_ARITHMETIC)
 #define POSIT_NATIVE_ARITHMETIC 1
 #endif
+// POSIT_OPERATION_TABLES: 0 computes with 8 bits as with 16, where 64 kB per operation are too much
+#if !defined(POSIT_OPERATION_TABLES)
+#define POSIT_OPERATION_TABLES 1
+#endif
 #if defined(__FAST_MATH__) || defined(_M_FP_FAST) || (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__) || \
     !defined(FLT_EVAL_METHOD) || FLT_EVAL_METHOD != 0
 #undef POSIT_NATIVE_ARITHMETIC
@@ -52,12 +59,15 @@
 #if defined(__GNUC__) || defined(__clang__)
 #define POSIT_NATIVE_INLINE [[gnu::always_inline]] inline
 #define POSIT_NATIVE_COLD   [[gnu::noinline, gnu::cold]] inline
+#define POSIT_NATIVE_CONSTANT [[gnu::noinline, gnu::const]] inline
 #elif defined(_MSC_VER)
 #define POSIT_NATIVE_INLINE __forceinline
 #define POSIT_NATIVE_COLD   __declspec(noinline) inline
+#define POSIT_NATIVE_CONSTANT __declspec(noinline) inline
 #else
 #define POSIT_NATIVE_INLINE inline
 #define POSIT_NATIVE_COLD   inline
+#define POSIT_NATIVE_CONSTANT inline
 #endif
 
 namespace sw { namespace universal { namespace posit_native {
@@ -292,10 +302,37 @@ namespace sw { namespace universal { namespace posit_native {
 		return encoding_in<nbits>(t);
 	}
 
-	template<unsigned nbits, unsigned es> POSIT_NATIVE_INLINE code add(code a, code b) noexcept { return compute<operation::add, nbits, es>(a, b); }
-	template<unsigned nbits, unsigned es> POSIT_NATIVE_INLINE code sub(code a, code b) noexcept { return compute<operation::sub, nbits, es>(a, b); }
-	template<unsigned nbits, unsigned es> POSIT_NATIVE_INLINE code mul(code a, code b) noexcept { return compute<operation::mul, nbits, es>(a, b); }
-	template<unsigned nbits, unsigned es> POSIT_NATIVE_INLINE code div(code a, code b) noexcept { return compute<operation::div, nbits, es>(a, b); }
+	// all results of an operation
+	template<unsigned nbits> inline constexpr bool tabulated = (POSIT_OPERATION_TABLES != 0) && nbits <= 8u;
+
+	template<operation op, unsigned nbits, unsigned es>
+	struct operation_table {
+		alignas(64) std::uint8_t result[std::size_t(1) << (2u * nbits)];
+		operation_table() noexcept {
+			for (code i = 0; i < (code(1) << (2u * nbits)); ++i) result[i] = std::uint8_t(compute<op, nbits, es>(i >> nbits, i & mask<nbits>));
+		}
+	};
+	// The table, filled by the first call. Every call returns the same address, so a compiler asks once per function
+	// or loop and not once per operation: a test at every operation took a third of the time
+	template<operation op, unsigned nbits, unsigned es>
+	POSIT_NATIVE_CONSTANT const std::uint8_t* results() noexcept {
+		static const operation_table<op, nbits, es> table;
+		return table.result;
+	}
+
+	template<operation op, unsigned nbits, unsigned es>
+	POSIT_NATIVE_INLINE code result_of(code a, code b) noexcept {
+		if constexpr (tabulated<nbits> && op == operation::sub) return result_of<operation::add, nbits, es>(a, (0u - b) & mask<nbits>);
+		else if constexpr (tabulated<nbits>) {
+			return results<op, nbits, es>()[(std::size_t(a) << nbits) | b];
+		}
+		else return compute<op, nbits, es>(a, b);
+	}
+
+	template<unsigned nbits, unsigned es> POSIT_NATIVE_INLINE code add(code a, code b) noexcept { return result_of<operation::add, nbits, es>(a, b); }
+	template<unsigned nbits, unsigned es> POSIT_NATIVE_INLINE code sub(code a, code b) noexcept { return result_of<operation::sub, nbits, es>(a, b); }
+	template<unsigned nbits, unsigned es> POSIT_NATIVE_INLINE code mul(code a, code b) noexcept { return result_of<operation::mul, nbits, es>(a, b); }
+	template<unsigned nbits, unsigned es> POSIT_NATIVE_INLINE code div(code a, code b) noexcept { return result_of<operation::div, nbits, es>(a, b); }
 
 	// the square root
 	template<unsigned nbits, unsigned es>
