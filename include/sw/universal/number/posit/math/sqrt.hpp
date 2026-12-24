@@ -12,6 +12,7 @@
 #include <universal/native/ieee754.hpp>   // posit.hpp users get to_binary(float) and friends through here
 #include <universal/internal/limbs/limb_kernels.hpp>   // sqrtrem, for posits wider than 64 bits
 #include <universal/number/posit/posit_limbs.hpp>
+#include <universal/number/posit/posit_word.hpp>
 
 namespace sw { namespace universal {
 
@@ -63,6 +64,10 @@ namespace sw { namespace universal {
 	template<unsigned nbits, unsigned es, typename bt>
 	inline posit<nbits, es, bt> sqrt(const posit<nbits, es, bt>& a) {
 		using Posit = posit<nbits, es, bt>;
+		if constexpr (posit_word::supported<nbits, es>) {
+			Posit root;
+			return root.setbits(posit_word::sqrt<nbits, es>(a.encoding()));
+		}
 		if (a.iszero() || a.isnar()) return a;
 		if (a.isneg()) return Posit(SpecificValue::nar);
 		if constexpr (nbits > 64) {

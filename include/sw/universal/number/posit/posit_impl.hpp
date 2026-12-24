@@ -76,6 +76,7 @@
 #include <universal/internal/blockbinary/blockbinary.hpp>
 #include <universal/internal/blocktriple/blocktriple.hpp>
 #include <universal/number/posit/posit_limbs.hpp>
+#include <universal/number/posit/posit_word.hpp>
 #include <universal/number/shared/specific_value_encoding.hpp>
 #include <universal/number/shared/integer_cast.hpp>
 // intermediate value tracing
@@ -516,6 +517,10 @@ public:
 	/// 0; a posit saturates to maxpos/minpos instead.
 	template<unsigned nnbits, unsigned ees, typename bbt>
 	posit(const posit<nnbits, ees, bbt>& a) noexcept {
+		if constexpr (posit_word::supported<nbits, es> && posit_word::supported<nnbits, ees>) {
+			setbits(posit_word::convert<nbits, es, nnbits, ees>(a.encoding()));
+			return;
+		}
 		if (a.iszero()) { setzero(); return; }
 		if (a.isnar())  { setnar();  return; }
 		using posit_limbs::limb_t;
@@ -643,6 +648,10 @@ public:
 	
 	// negation operator
 	constexpr posit operator-() const {
+		if constexpr (posit_word::supported<nbits, es>) {
+			posit negated(*this);
+			return negated.setbits(posit_word::negate<nbits>(encoding()));
+		}
 		if (iszero()) {
 			return *this;
 		}
@@ -686,7 +695,11 @@ public:
 		if (isnar() || rhs.isnar()) {
 			throw posit_operand_is_nar{};
 		}
-#else
+#endif
+		if constexpr (posit_word::supported<nbits, es>) {
+			return setbits(posit_word::add<nbits, es>(encoding(), rhs.encoding()));
+		}
+#if !POSIT_THROW_ARITHMETIC_EXCEPTION
 		if (isnar() || rhs.isnar()) {
 			setnar();
 			return *this;
@@ -738,7 +751,11 @@ public:
 		if (isnar() || rhs.isnar()) {
 			throw posit_operand_is_nar{};
 		}
-#else
+#endif
+		if constexpr (posit_word::supported<nbits, es>) {
+			return setbits(posit_word::mul<nbits, es>(encoding(), rhs.encoding()));
+		}
+#if !POSIT_THROW_ARITHMETIC_EXCEPTION
 		if (isnar() || rhs.isnar()) {
 			setnar();
 			return *this;
@@ -803,6 +820,9 @@ public:
 			return *this;
 		}
 #endif
+		if constexpr (posit_word::supported<nbits, es>) {
+			return setbits(posit_word::div<nbits, es>(encoding(), rhs.encoding()));
+		}
 		// arithmetic operation via blocktriple
 		blocktriple<fbits, BlockTripleOperator::DIV, bt> a, b, ratio;
 
@@ -897,6 +917,9 @@ public:
 	// Selectors
 	constexpr bool sign() const noexcept { return _block.test(nbits - 1); }
 	int scale() const noexcept { 
+		if constexpr (posit_word::supported<nbits, es>) {
+			if (!iszero() && !isnar()) return static_cast<int>(posit_word::scale<nbits, es>(encoding()));
+		}
 		blockbinary<nbits, bt> tmp(bits());
 		tmp = sign() ? twosComplement(tmp) : tmp;
 		positRegime<nbits, es, bt> r;
@@ -907,6 +930,7 @@ public:
 		return r.scale() + e.scale();
 	}
 	constexpr bool isnar() const noexcept {
+		if constexpr (nbits <= 64u) return _block.to_ull() == (std::uint64_t(1) << (nbits - 1u));
 		if (!_block.test(nbits - 1)) return false;
 		blockbinary<nbits, bt> tmp(_block);			
 		tmp.setbit(nbits - 1, false);
@@ -954,7 +978,7 @@ public:
 	}
 
 	blockbinary<nbits, bt, BinaryNumberType::Signed> bits() const noexcept { return _block; }
-	unsigned long long encoding() const noexcept { return _block.to_ull(); }
+	constexpr unsigned long long encoding() const noexcept { return _block.to_ull(); }
 
 	// Modifiers
 	constexpr void clear() noexcept { _block.clear(); }
@@ -1052,6 +1076,11 @@ public:
 		// is rebuilt with an explicit hidden bit so quire/blocktriple consumers no longer need posit-specific logic.
 		if (iszero()) { tgt.setzero(); return; }
 		if (isnar())  { tgt.setnan();  return; }
+		if constexpr (posit_word::supported<nbits, es>) {
+			const posit_word::magnitude v = posit_word::decode_magnitude<nbits, es>(encoding());
+			tgt.set(v.negative, static_cast<int>(v.scale), v.m >> (62u - fbits));
+			return;
+		}
 		unpack(tgt, 0u);
 	}
 
@@ -1143,6 +1172,10 @@ private:
 	Real to_native() const {
 		if (iszero())  return Real(0);
 		if (isnar())   return std::numeric_limits<Real>::quiet_NaN();
+		// every value a double: the cast to float is then the only rounding, and to long double exact
+		if constexpr (posit_word::fits_double<nbits, es>) {
+			return static_cast<Real>(std::bit_cast<double>(posit_word::double_bits<nbits, es>(encoding())));
+		}
 		bool		     		_sign{ false };
 		positRegime<nbits, es, bt>   _regime;
 		positExponent<nbits, es, bt> _exponent;
@@ -1464,7 +1497,10 @@ private:
 			source_fraction = rawFrac;
 		}
 
-		if constexpr (nbits <= 64) {
+		if constexpr (posit_word::supported<nbits, es>) {
+			return setbits(posit_word::from_fields<nbits, es>(s, scale, source_fraction << (64u - ieee_fbits)));
+		}
+		else if constexpr (nbits <= 64) {
 			// Direct uint64_t encoding path (the same encoder used by integer construction).
 			bool saturated = false;
 			uint64_t encoded = encode_positive_with_scale_and_fraction(

@@ -7,6 +7,7 @@
 //
 // This file is part of the universal numbers project, which is released under an MIT Open Source license.
 //
+// For nbits <= 32, fma and fmma are evaluated on one word (posit_word.hpp). Otherwise
 // fma(a, b, c) = a*b + c, fam(a, b, c) = (a + b)*c and fmma(a, b, c, d) = a*b +/- c*d are evaluated on
 // 64-bit limbs (#2071). Each posit enters as its exact significand and scale (posit_limbs::decode),
 // products are exact, and sums are exact too, except that an addend too small to move the result
@@ -30,6 +31,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <universal/number/posit/posit_limbs.hpp>
+#include <universal/number/posit/posit_word.hpp>
 
 namespace sw { namespace universal {
 
@@ -180,6 +182,10 @@ namespace posit_fused {
 template<unsigned nbits, unsigned es, typename bt>
 posit<nbits, es, bt> fma(const posit<nbits, es, bt>& a, const posit<nbits, es, bt>& b,
                          const posit<nbits, es, bt>& c) {
+	if constexpr (posit_word::supported<nbits, es>) {
+		posit<nbits, es, bt> r;
+		return r.setbits(posit_word::fma<nbits, es>(a.encoding(), b.encoding(), c.encoding()));
+	}
 	using namespace posit_fused;
 	constexpr std::size_t N = capacity<nbits, es, bt>();
 	constexpr std::int64_t F = posit<nbits, es, bt>::fbits;
@@ -209,6 +215,11 @@ template<unsigned nbits, unsigned es, typename bt>
 posit<nbits, es, bt> fmma(const posit<nbits, es, bt>& a, const posit<nbits, es, bt>& b,
                           const posit<nbits, es, bt>& c, const posit<nbits, es, bt>& d,
                           bool opIsAdd = true) {
+	if constexpr (posit_word::supported<nbits, es>) {
+		posit<nbits, es, bt> r;
+		const posit_word::word last = opIsAdd ? d.encoding() : posit_word::negate<nbits>(d.encoding());
+		return r.setbits(posit_word::fmma<nbits, es>(a.encoding(), b.encoding(), c.encoding(), last));
+	}
 	using namespace posit_fused;
 	constexpr std::size_t N = capacity<nbits, es, bt>();
 	constexpr std::int64_t F = posit<nbits, es, bt>::fbits;
