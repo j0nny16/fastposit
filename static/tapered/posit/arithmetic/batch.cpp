@@ -83,6 +83,7 @@ namespace {
 		check("sqrt(a)", [&] { posit_batch::sqrt(n, a.data(), r.data()); }, [&](std::size_t i) { return sqrt(a[i]); });
 		check("a * b + c", [&] { posit_batch::fma(n, a.data(), b.data(), c.data(), r.data()); }, [&](std::size_t i) { return fma(a[i], b[i], c[i]); });
 		check("a * scale + c", [&] { posit_batch::fma(n, a.data(), scale, c.data(), r.data()); }, [&](std::size_t i) { return fma(a[i], scale, c[i]); });
+		check("a * scale + other", [&] { posit_batch::fma(n, a.data(), scale, other, r.data()); }, [&](std::size_t i) { return fma(a[i], scale, other); });
 		check("a * scale + b * other", [&] { posit_batch::fmma(n, a.data(), scale, b.data(), other, r.data()); },
 		      [&](std::size_t i) { return fmma(a[i], scale, b[i], other); });
 

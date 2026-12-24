@@ -217,6 +217,13 @@ namespace sw { namespace universal { namespace posit_batch {
 		POSIT_BATCH_TRANSFORM(fma, a, b, c)
 		for (std::size_t i = 0; i < n; ++i) r[i] = sw::universal::fma(a[i], b, c[i]);
 	}
+	/// r[i] = a[i] scale + c for one value c, rounded once
+	template<unsigned nbits, unsigned es, typename bt>
+	inline void fma(std::size_t n, const posit<nbits, es, bt>* a, const posit<nbits, es, bt>& scale, const posit<nbits, es, bt>& c, posit<nbits, es, bt>* r) {
+		const posit<nbits, es, bt> b = scale, d = c;
+		POSIT_BATCH_TRANSFORM(fma, a, b, d)
+		for (std::size_t i = 0; i < n; ++i) r[i] = sw::universal::fma(a[i], b, d);
+	}
 	/// r[i] = a[i] alpha + b[i] beta, rounded once
 	template<unsigned nbits, unsigned es, typename bt>
 	inline void fmma(std::size_t n, const posit<nbits, es, bt>* a, const posit<nbits, es, bt>& alpha, const posit<nbits, es, bt>* b, const posit<nbits, es, bt>& beta, posit<nbits, es, bt>* r) {
