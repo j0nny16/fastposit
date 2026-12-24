@@ -64,7 +64,11 @@ namespace sw { namespace universal {
 	template<unsigned nbits, unsigned es, typename bt>
 	inline posit<nbits, es, bt> sqrt(const posit<nbits, es, bt>& a) {
 		using Posit = posit<nbits, es, bt>;
-		if constexpr (posit_word::supported<nbits, es>) {
+		if constexpr (posit_native::supported<nbits, es>) {
+			Posit root;
+			return root.setbits(posit_native::sqrt<nbits, es>(a.code()));
+		}
+		else if constexpr (posit_word::supported<nbits, es>) {
 			Posit root;
 			return root.setbits(posit_word::sqrt<nbits, es>(a.encoding()));
 		}

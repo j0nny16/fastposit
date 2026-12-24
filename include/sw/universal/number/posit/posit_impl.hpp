@@ -77,6 +77,7 @@
 #include <universal/internal/blocktriple/blocktriple.hpp>
 #include <universal/number/posit/posit_limbs.hpp>
 #include <universal/number/posit/posit_word.hpp>
+#include <universal/number/posit/posit_native.hpp>
 #include <universal/number/shared/specific_value_encoding.hpp>
 #include <universal/number/shared/integer_cast.hpp>
 // intermediate value tracing
@@ -517,7 +518,11 @@ public:
 	/// 0; a posit saturates to maxpos/minpos instead.
 	template<unsigned nnbits, unsigned ees, typename bbt>
 	posit(const posit<nnbits, ees, bbt>& a) noexcept {
-		if constexpr (posit_word::supported<nbits, es> && posit_word::supported<nnbits, ees>) {
+		if constexpr (posit_native::supported<nbits, es> && posit_native::supported<nnbits, ees>) {
+			setbits(posit_native::convert<nbits, es, nnbits, ees>(posit_native::code(a.encoding())));
+			return;
+		}
+		else if constexpr (posit_word::supported<nbits, es> && posit_word::supported<nnbits, ees>) {
 			setbits(posit_word::convert<nbits, es, nnbits, ees>(a.encoding()));
 			return;
 		}
@@ -696,6 +701,9 @@ public:
 			throw posit_operand_is_nar{};
 		}
 #endif
+		if constexpr (posit_native::supported<nbits, es>) {
+			if (!std::is_constant_evaluated()) return setbits(posit_native::add<nbits, es>(code(), rhs.code()));
+		}
 		if constexpr (posit_word::supported<nbits, es>) {
 			return setbits(posit_word::add<nbits, es>(encoding(), rhs.encoding()));
 		}
@@ -736,6 +744,11 @@ public:
 		return *this += posit<nbits, es, bt>(rhs);
 	}
 	constexpr posit& operator-=(const posit& rhs) {
+#if !POSIT_THROW_ARITHMETIC_EXCEPTION && !POSIT_TRACE_ENABLED
+		if constexpr (posit_native::supported<nbits, es>) {
+			if (!std::is_constant_evaluated()) return setbits(posit_native::sub<nbits, es>(code(), rhs.code()));
+		}
+#endif
 		return *this += (-rhs);
 	}
 	constexpr posit& operator-=(double rhs) {
@@ -752,6 +765,9 @@ public:
 			throw posit_operand_is_nar{};
 		}
 #endif
+		if constexpr (posit_native::supported<nbits, es>) {
+			if (!std::is_constant_evaluated()) return setbits(posit_native::mul<nbits, es>(code(), rhs.code()));
+		}
 		if constexpr (posit_word::supported<nbits, es>) {
 			return setbits(posit_word::mul<nbits, es>(encoding(), rhs.encoding()));
 		}
@@ -803,10 +819,11 @@ public:
 		if (isnar()) {
 			throw posit_numerator_is_nar{};
 		}
-		if (iszero() || isnar()) {
-			return *this;
+#endif
+		if constexpr (posit_native::supported<nbits, es>) {
+			if (!std::is_constant_evaluated()) return setbits(posit_native::div<nbits, es>(code(), rhs.code()));
 		}
-#else
+#if !POSIT_THROW_ARITHMETIC_EXCEPTION
 		// not throwing is a quiet signalling NaR
 		if (rhs.iszero()) {
 			setnar();
@@ -816,10 +833,10 @@ public:
 			setnar();
 			return *this;
 		}
+#endif
 		if (iszero() || isnar()) {
 			return *this;
 		}
-#endif
 		if constexpr (posit_word::supported<nbits, es>) {
 			return setbits(posit_word::div<nbits, es>(encoding(), rhs.encoding()));
 		}
@@ -979,6 +996,7 @@ public:
 
 	blockbinary<nbits, bt, BinaryNumberType::Signed> bits() const noexcept { return _block; }
 	constexpr unsigned long long encoding() const noexcept { return _block.to_ull(); }
+	constexpr posit_native::code code() const noexcept { return static_cast<posit_native::code>(_block.to_ull()); }   // nbits <= 32
 
 	// Modifiers
 	constexpr void clear() noexcept { _block.clear(); }
@@ -1170,6 +1188,7 @@ private:
 
 	template<typename Real>
 	Real to_native() const {
+		if constexpr (posit_native::supported<nbits, es>) return static_cast<Real>(posit_native::to_double<nbits, es>(code()));
 		if (iszero())  return Real(0);
 		if (isnar())   return std::numeric_limits<Real>::quiet_NaN();
 		// every value a double: the cast to float is then the only rounding, and to long double exact
@@ -1457,6 +1476,9 @@ private:
 		// extractFields uses __builtin_bit_cast (constexpr on gcc/clang/MSVC),
 		// avoiding std::frexp / std::isnan / std::isinf which are not constexpr
 		// before C++26.
+		if constexpr (posit_native::supported<nbits, es> && std::numeric_limits<Real>::digits <= 53) {
+			if (!std::is_constant_evaluated()) return setbits(posit_native::from_double<nbits, es>(static_cast<double>(rhs)));
+		}
 		bool s = false;
 		uint64_t rawExp = 0;
 		uint64_t rawFrac = 0;

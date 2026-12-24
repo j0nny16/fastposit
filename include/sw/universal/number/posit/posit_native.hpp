@@ -1,0 +1,410 @@
+#pragma once
+// posit_native.hpp: posit arithmetic on the doubles of the processor, for nbits <= 32
+//
+// Copyright (C) 2017 Stillwater Supercomputing, Inc.
+// SPDX-License-Identifier: MIT
+//
+// This file is part of the universal numbers project, which is released under an MIT Open Source license.
+//
+// Every posit of up to 32 bits is a double: it has at most 30 significant bits and, for a moderate es, a small
+// exponent. So the processor can compute with it. What is left to do is to read an encoding into a double and
+// to round a double to an encoding, and both are one table lookup and one or two operations.
+//
+//   round  Between two powers of two the posits are evenly spaced, by u say. Add (3 * 2^51 + b) u to a double s
+//          of this range: the last place of the sum has the weight u, so the processor rounds s to a multiple of u,
+//          to nearest, and the lowest bits of the sum count the steps. Consecutive posits have consecutive
+//          encodings. Hence, for the right b, these bits are the encoding, and of two neighbors at the same distance
+//          the processor takes the even one, as a posit does. Where posits are further apart than powers of two, or
+//          beyond minpos and maxpos, other spacings give the right encoding in the same way. The number to add
+//          depends on the sign and the exponent of s, its 12 leading bits.
+//   read   In such a range the bits of the double are a linear function of the encoding. Its leading bits select the
+//          two coefficients. A few blocks of encodings hold several ranges, those of the largest and the smallest
+//          posits, together with NaR. They read as NaN, which every operation carries to its end: one test there sends
+//          them to the complete decoder.
+//
+// The results are those of posit_word.hpp and posit_limbs.hpp, bit for bit: rounded once, to nearest, ties to even,
+// never to zero or NaR. For nbits <= 27 + es a double is precise enough that rounding to it first does no harm to +, -,
+// *, / and the square root: it has two bits more than twice the significant bits of a posit (Figueroa, When is double
+// rounding innocuous?, 1995). Beyond, and for fused operations, each operation checks for the one harmful case, a double
+// halfway between two posits that is not exact.
+//
+// This code needs doubles that are evaluated as written, in the rounding mode to nearest. It is not used in constant
+// expressions, and not at all where a compiler flag or the processor changes the arithmetic of doubles.
+#include <bit>
+#include <cfloat>
+#include <cmath>
+#include <cstdint>
+#include <universal/number/posit/posit_word.hpp>
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
+
+// POSIT_NATIVE_ARITHMETIC: 0 keeps every configuration on integer arithmetic
+#if !defined(POSIT_NATIVE_ARITHMETIC)
+#define POSIT_NATIVE_ARITHMETIC 1
+#endif
+#if defined(__FAST_MATH__) || defined(_M_FP_FAST) || (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__) || \
+    !defined(FLT_EVAL_METHOD) || FLT_EVAL_METHOD != 0
+#undef POSIT_NATIVE_ARITHMETIC
+#define POSIT_NATIVE_ARITHMETIC 0
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#define POSIT_NATIVE_INLINE [[gnu::always_inline]] inline
+#define POSIT_NATIVE_COLD   [[gnu::noinline, gnu::cold]] inline
+#elif defined(_MSC_VER)
+#define POSIT_NATIVE_INLINE __forceinline
+#define POSIT_NATIVE_COLD   __declspec(noinline) inline
+#else
+#define POSIT_NATIVE_INLINE inline
+#define POSIT_NATIVE_COLD   inline
+#endif
+
+namespace sw { namespace universal { namespace posit_native {
+
+	using posit_word::word;
+	using code = std::uint32_t;      // an encoding, with zeros above nbits
+
+	// the configurations served here. The scale of a product or a quotient stays far from the limits of a double
+	template<unsigned nbits, unsigned es>
+	inline constexpr bool supported = (POSIT_NATIVE_ARITHMETIC != 0) && posit_word::supported<nbits, es> && nbits >= 3u && posit_word::max_scale<nbits, es> <= 480;
+
+	// the most significant bits a value has, the hidden bit included
+	template<unsigned nbits, unsigned es> inline constexpr int digits = (nbits > es + 3u) ? int(nbits - 2u - es) : 1;
+
+	// whether a double is precise enough for a sum, a quotient or a root that is rounded again, and for a product
+	template<unsigned nbits, unsigned es> inline constexpr bool narrow = 2 * digits<nbits, es> + 2 <= 53;
+
+	template<unsigned nbits> inline constexpr code mask = code(posit_word::mask<nbits>);
+	template<unsigned nbits> inline constexpr code nar  = code(posit_word::nar<nbits>);
+
+	inline constexpr word quiet_nan = word(0x7FF8) << 48;
+
+	/////////////////////////////////////////////////////////////////////////////////
+	// from a double to an encoding
+
+	// the number to add to a double, by its 12 leading bits. NaN for infinities and NaN
+	template<unsigned nbits, unsigned es>
+	struct rounding_table {
+		double addend[4096];
+
+		constexpr rounding_table() noexcept : addend{} {
+			constexpr int  limit = int(posit_word::max_scale<nbits, es>);
+			constexpr word one   = word(1) << 62;
+			for (int exponent = 0; exponent < 2048; ++exponent) {
+				const int e = exponent - 1023;
+				word first = 0;       // the encoding that a sum with the mantissa 3 * 2^51 stands for
+				int  unit  = e + 2;   // the logarithm of the spacing: with this one, every s of the range rounds to 0 steps
+				if (e >= limit) first = posit_word::maxpos<nbits>;
+				else if (e < -limit) first = (exponent == 0) ? 0u : 1u;
+				else {
+					const word at = posit_word::encode<nbits, es>(e, posit_word::sword(one));
+					const int  k  = e >> es;
+					const int  f  = int(nbits) - 3 - int(es) - (k ^ (k >> 31));   // the fraction bits
+					if (f >= 0) {
+						unit  = e - f;
+						first = at - (word(1) << f);
+					}
+					else {
+						// posits are powers of two, further apart: either one encoding for the whole range, or 2^e is
+						// halfway between two of them
+						const word above = posit_word::encode<nbits, es>(e, posit_word::sword(one + 1u));
+						const word below = posit_word::encode<nbits, es>(e - 1, posit_word::sword(one + (one - 1u)));
+						if (above != below) unit = e + 1;
+						first = below;
+					}
+				}
+				if (exponent == 2047 || unit + 52 > 1023) {   // no finite number is large enough
+					addend[exponent] = addend[exponent + 2048] = std::bit_cast<double>(quiet_nan);
+					continue;
+				}
+				const word binade = word(unit + 52 + 1023) << 52;
+				addend[exponent]        = std::bit_cast<double>(binade + (word(1) << 51) + first);
+				addend[exponent + 2048] = std::bit_cast<double>(binade + (word(1) << 51) - first);
+			}
+		}
+	};
+	template<unsigned nbits, unsigned es> inline constexpr rounding_table<nbits, es> rounding{};
+
+	POSIT_NATIVE_INLINE double addend_of(const double* table, double s) noexcept { return table[std::bit_cast<word>(s) >> 52]; }
+
+	// the encoding in the lowest bits of a sum with an addend; bits above nbits are not zero for a negative number
+	POSIT_NATIVE_INLINE code low_bits(double t) noexcept { return code(std::bit_cast<word>(t)); }
+
+	// a double, rounded to nearest. The sum of table and s is NaN for infinities, NaN and numbers above 2^969
+	template<unsigned nbits, unsigned es>
+	POSIT_NATIVE_INLINE double rounded(double s) noexcept { return s + addend_of(rounding<nbits, es>.addend, s); }
+
+	/////////////////////////////////////////////////////////////////////////////////
+	// from an encoding to a double
+
+	// a block is an encoding whose lower bits are zero, and those before it, down to the previous such one: so
+	// zero is alone in its block
+	inline constexpr unsigned index_bits = 9u;
+
+	template<unsigned nbits> inline constexpr bool small = nbits <= index_bits + 1u;   // all values fit a table
+
+	template<unsigned nbits, unsigned es, bool all = small<nbits>>
+	struct reading_table {
+		static constexpr unsigned low = nbits - index_bits;
+		word step[(1u << index_bits) + 1u];
+		word base[(1u << index_bits) + 1u];     // the bits of the double are step * encoding + base
+
+		constexpr reading_table() noexcept : step{}, base{} {
+			constexpr word length = word(1) << low;
+			for (word block = 1; block <= (word(1) << index_bits); ++block) {
+				const word last = block << low, first = last - length + 1u;
+				step[block] = 0;
+				base[block] = quiet_nan;
+				if (last > posit_word::mask<nbits> || last == posit_word::nar<nbits>) continue;
+				// linear, if the first step leads to the last encoding: steps shrink towards 1, or grow away from it
+				const word from = posit_word::double_bits<nbits, es>(first);
+				const word next = posit_word::double_bits<nbits, es>(first + 1u) - from;
+				if (posit_word::double_bits<nbits, es>(last) - from != next * (length - 1u)) continue;
+				step[block] = next;
+				base[block] = from - next * first;
+			}
+		}
+	};
+	template<unsigned nbits, unsigned es>
+	struct reading_table<nbits, es, true> {
+		double value[std::size_t(1) << nbits];
+		constexpr reading_table() noexcept : value{} {
+			for (word c = 1; c <= posit_word::mask<nbits>; ++c)
+				value[c] = std::bit_cast<double>(posit_word::isnar<nbits>(c) ? quiet_nan : posit_word::double_bits<nbits, es>(c));
+		}
+	};
+	template<unsigned nbits, unsigned es> inline constexpr reading_table<nbits, es> reading{};
+
+	// the value of an encoding, or NaN for NaR and for those that need value()
+	template<unsigned nbits, unsigned es>
+	POSIT_NATIVE_INLINE double read(code c) noexcept {
+		const auto& table = reading<nbits, es>;
+		if constexpr (small<nbits>) return table.value[c];
+		else {
+			const word x = c, block = (x + ((word(1) << table.low) - 1u)) >> table.low;
+			return std::bit_cast<double>(x * table.step[block] + table.base[block]);
+		}
+	}
+
+	// the value of any encoding, NaN for NaR
+	template<unsigned nbits, unsigned es>
+	POSIT_NATIVE_INLINE double value(code c) noexcept {
+		if (posit_word::special<nbits>(c)) return (c == 0u) ? 0.0 : std::bit_cast<double>(quiet_nan);
+		return std::bit_cast<double>(posit_word::double_bits<nbits, es>(c));
+	}
+
+	/////////////////////////////////////////////////////////////////////////////////
+	// arithmetic
+
+	// the root of a number that is not negative; NaN otherwise
+	POSIT_NATIVE_INLINE double root(double x) noexcept {
+#if defined(__SSE2__) || defined(_M_X64)
+		return _mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(x)));   // std::sqrt would set errno
+#else
+		return std::sqrt(x);
+#endif
+	}
+
+	// what a + b loses in s, its double: exact (Knuth)
+	POSIT_NATIVE_INLINE double sum_error(double a, double b, double s) noexcept {
+		const double z = s - a;
+		return (a - (s - z)) + (b - z);
+	}
+
+	// s for a number s + error that is not a double, with the error left in the last bit of s: rounded to odd
+	POSIT_NATIVE_INLINE double jammed(double s, double error) noexcept {
+		const word bits = std::bit_cast<word>(s);
+		if (error == 0.0 || (bits & 1u) != 0u) return s;
+		return std::bit_cast<double>(((error > 0.0) == (s > 0.0)) ? bits + 1u : bits - 1u);
+	}
+
+	// half the spacing at an addend: 2^52 steps are the power of two below it
+	POSIT_NATIVE_INLINE double half_step(double addend) noexcept {
+#if defined(__SSE2__) || defined(_M_X64)
+		return _mm_cvtsd_f64(_mm_and_pd(_mm_set_sd(addend), _mm_castsi128_pd(_mm_set1_epi64x(std::int64_t(word(0xFFF) << 52))))) * 0x1p-53;
+#else
+		return std::bit_cast<double>(std::bit_cast<word>(addend) & (word(0xFFF) << 52)) * 0x1p-53;
+#endif
+	}
+
+	// the encoding in a sum with an addend that is not NaN
+	template<unsigned nbits>
+	POSIT_NATIVE_INLINE code encoding_in(double t) noexcept { return low_bits(t) & mask<nbits>; }
+
+	// a double rounded to a posit, NaR for infinities and NaN: for the results of arithmetic, which are neither
+	// subnormal nor above 2^969
+	template<unsigned nbits, unsigned es>
+	POSIT_NATIVE_INLINE code encode(double s) noexcept {
+		const double t = rounded<nbits, es>(s);
+		return (t != t) ? nar<nbits> : encoding_in<nbits>(t);
+	}
+
+	enum class operation { add, sub, mul, div };
+
+	// any operands
+	template<operation op, unsigned nbits, unsigned es>
+	POSIT_NATIVE_COLD code complete(code a, code b) noexcept {
+		if constexpr (narrow<nbits, es> || op == operation::add || op == operation::sub) {
+			const double x = value<nbits, es>(a);
+			const double y = (op == operation::sub) ? -value<nbits, es>(b) : value<nbits, es>(b);
+			double s;
+			if constexpr (op == operation::mul) s = x * y;
+			else if constexpr (op == operation::div) s = x / y;
+			else {
+				s = x + y;
+				if constexpr (!narrow<nbits, es>) s = jammed(s, sum_error(x, y, s));
+			}
+			return encode<nbits, es>(s);
+		}
+		else if constexpr (op == operation::mul) return code(posit_word::mul<nbits, es>(a, b));
+		else return code(posit_word::div<nbits, es>(a, b));
+	}
+
+	template<operation op, unsigned nbits, unsigned es>
+	POSIT_NATIVE_INLINE code compute(code a, code b) noexcept {
+		const double x = read<nbits, es>(a);
+		const double y = (op == operation::sub) ? -read<nbits, es>(b) : read<nbits, es>(b);
+		double s;
+		if constexpr (op == operation::mul) s = x * y;
+		else if constexpr (op == operation::div) s = x / y;
+		else s = x + y;
+		const double addend = addend_of(rounding<nbits, es>.addend, s);
+		double t = s + addend;
+		if constexpr (narrow<nbits, es>) {
+			if (t != t) [[unlikely]] return complete<op, nbits, es>(a, b);
+		}
+		else if constexpr (op == operation::mul) {
+#if defined(__FMA__) || defined(__ARM_FEATURE_FMA)
+			t = std::fma(x, y, addend);      // the exact product, rounded once
+			if (t != t) [[unlikely]] return complete<op, nbits, es>(a, b);
+#else
+			if (!(std::fabs(s - (t - addend)) < half_step(addend))) [[unlikely]] return complete<op, nbits, es>(a, b);
+#endif
+		}
+		else if constexpr (op == operation::div) {
+			if (!(std::fabs(s - (t - addend)) < half_step(addend))) [[unlikely]] return complete<op, nbits, es>(a, b);
+		}
+		else {
+			// what s and the rounding lost together. The error of s is not less than 2^-30 of half a step
+			if (!(std::fabs((s - (t - addend)) + sum_error(x, y, s)) <= half_step(addend))) [[unlikely]] return complete<op, nbits, es>(a, b);
+		}
+		return encoding_in<nbits>(t);
+	}
+
+	template<unsigned nbits, unsigned es> POSIT_NATIVE_INLINE code add(code a, code b) noexcept { return compute<operation::add, nbits, es>(a, b); }
+	template<unsigned nbits, unsigned es> POSIT_NATIVE_INLINE code sub(code a, code b) noexcept { return compute<operation::sub, nbits, es>(a, b); }
+	template<unsigned nbits, unsigned es> POSIT_NATIVE_INLINE code mul(code a, code b) noexcept { return compute<operation::mul, nbits, es>(a, b); }
+	template<unsigned nbits, unsigned es> POSIT_NATIVE_INLINE code div(code a, code b) noexcept { return compute<operation::div, nbits, es>(a, b); }
+
+	// the square root
+	template<unsigned nbits, unsigned es>
+	POSIT_NATIVE_COLD code complete_sqrt(code a) noexcept {
+		if constexpr (narrow<nbits, es>) return encode<nbits, es>(root(value<nbits, es>(a)));
+		else return code(posit_word::sqrt<nbits, es>(a));
+	}
+	template<unsigned nbits, unsigned es>
+	POSIT_NATIVE_INLINE code sqrt(code a) noexcept {
+		const double s = root(read<nbits, es>(a));
+		const double addend = addend_of(rounding<nbits, es>.addend, s);
+		const double t = s + addend;
+		if constexpr (narrow<nbits, es>) {
+			if (t != t) [[unlikely]] return complete_sqrt<nbits, es>(a);
+		}
+		else if (!(std::fabs(s - (t - addend)) < half_step(addend))) [[unlikely]] return complete_sqrt<nbits, es>(a);
+		return encoding_in<nbits>(t);
+	}
+
+	// whether fused operations are served: where a product of two values is a double, or its error is one operation away
+	template<unsigned nbits, unsigned es>
+#if defined(__FMA__) || defined(__ARM_FEATURE_FMA)
+	inline constexpr bool fused = supported<nbits, es>;
+#else
+	inline constexpr bool fused = supported<nbits, es> && narrow<nbits, es>;
+#endif
+
+	// p + q rounded once, for doubles p and q, or for p + lost + q with |lost| <= 2^-53 |p|. NaN where that takes care
+	template<unsigned nbits, unsigned es, bool exact>
+	POSIT_NATIVE_INLINE double fused_sum(double p, double lost, double q) noexcept {
+		const double s      = p + q;
+		const double error  = sum_error(p, q, s);
+		const double addend = addend_of(rounding<nbits, es>.addend, s);
+		const double t      = s + addend;
+		const double room   = half_step(addend) - std::fabs(s - (t - addend));    // from s to the next change of the result
+		const bool   good   = exact ? (std::fabs(error) <= room) : ((std::fabs(error) + std::fabs(lost)) * 1024.0 <= room);
+		return good ? t : std::bit_cast<double>(quiet_nan);
+	}
+
+	// a * b + c, rounded once
+	template<unsigned nbits, unsigned es>
+	POSIT_NATIVE_COLD code complete_fma(code a, code b, code c) noexcept {
+		if constexpr (narrow<nbits, es>) {
+			const double p = value<nbits, es>(a) * value<nbits, es>(b), q = value<nbits, es>(c), s = p + q;
+			return encode<nbits, es>(jammed(s, sum_error(p, q, s)));
+		}
+		else return code(posit_word::fma<nbits, es>(a, b, c));
+	}
+	template<unsigned nbits, unsigned es>
+	POSIT_NATIVE_INLINE code fma(code a, code b, code c) noexcept {
+		const double x = read<nbits, es>(a), y = read<nbits, es>(b), z = read<nbits, es>(c);
+		const double p = x * y;
+		const double t = fused_sum<nbits, es, narrow<nbits, es>>(p, narrow<nbits, es> ? 0.0 : std::fma(x, y, -p), z);
+		if (t != t) [[unlikely]] return complete_fma<nbits, es>(a, b, c);
+		return encoding_in<nbits>(t);
+	}
+
+	// a * b + c * d, rounded once, for configurations whose products are doubles
+	template<unsigned nbits, unsigned es>
+	POSIT_NATIVE_COLD code complete_fmma(code a, code b, code c, code d) noexcept {
+		const double p = value<nbits, es>(a) * value<nbits, es>(b), q = value<nbits, es>(c) * value<nbits, es>(d), s = p + q;
+		return encode<nbits, es>(jammed(s, sum_error(p, q, s)));
+	}
+	template<unsigned nbits, unsigned es>
+	POSIT_NATIVE_INLINE code fmma(code a, code b, code c, code d) noexcept {
+		const double p = read<nbits, es>(a) * read<nbits, es>(b), q = read<nbits, es>(c) * read<nbits, es>(d);
+		const double t = fused_sum<nbits, es, true>(p, 0.0, q);
+		if (t != t) [[unlikely]] return complete_fmma<nbits, es>(a, b, c, d);
+		return encoding_in<nbits>(t);
+	}
+
+	/////////////////////////////////////////////////////////////////////////////////
+	// conversions
+
+	// an encoding as a double, NaN for NaR: exact
+	template<unsigned nbits, unsigned es>
+	POSIT_NATIVE_COLD double complete_value(code a) noexcept { return value<nbits, es>(a); }
+	template<unsigned nbits, unsigned es>
+	POSIT_NATIVE_INLINE double to_double(code a) noexcept {
+		const double x = read<nbits, es>(a);
+		if constexpr (!small<nbits>) {
+			if (x != x) [[unlikely]] return complete_value<nbits, es>(a);
+		}
+		return x;
+	}
+
+	// any double, rounded to nearest: NaR for infinities and NaN, never zero for a number that is not
+	template<unsigned nbits, unsigned es>
+	POSIT_NATIVE_COLD code complete_from_double(double x) noexcept {
+		if (x != x || std::fabs(x) > DBL_MAX) return nar<nbits>;
+		const code magnitude = (std::fabs(x) < 1.0) ? code(1) : code(posit_word::maxpos<nbits>);
+		return (x < 0.0) ? (code(0) - magnitude) & mask<nbits> : magnitude;
+	}
+	template<unsigned nbits, unsigned es>
+	POSIT_NATIVE_INLINE code from_double(double x) noexcept {
+		const double t = rounded<nbits, es>(x);
+		const bool subnormal = (std::bit_cast<word>(x) << 1) - 1u < (word(1) << 53) - 1u;
+		if (t != t || subnormal) [[unlikely]] return complete_from_double<nbits, es>(x);
+		return encoding_in<nbits>(t);
+	}
+
+	// a posit of one configuration, rounded to another
+	template<unsigned nbits, unsigned es, unsigned from_nbits, unsigned from_es>
+	POSIT_NATIVE_COLD code complete_convert(code a) noexcept { return encode<nbits, es>(value<from_nbits, from_es>(a)); }
+	template<unsigned nbits, unsigned es, unsigned from_nbits, unsigned from_es>
+	POSIT_NATIVE_INLINE code convert(code a) noexcept {
+		const double t = rounded<nbits, es>(read<from_nbits, from_es>(a));
+		if (t != t) [[unlikely]] return complete_convert<nbits, es, from_nbits, from_es>(a);
+		return encoding_in<nbits>(t);
+	}
+
+}}} // namespace sw::universal::posit_native

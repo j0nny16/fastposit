@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <universal/number/posit/posit_limbs.hpp>
 #include <universal/number/posit/posit_word.hpp>
+#include <universal/number/posit/posit_native.hpp>
 
 namespace sw { namespace universal {
 
@@ -182,7 +183,11 @@ namespace posit_fused {
 template<unsigned nbits, unsigned es, typename bt>
 posit<nbits, es, bt> fma(const posit<nbits, es, bt>& a, const posit<nbits, es, bt>& b,
                          const posit<nbits, es, bt>& c) {
-	if constexpr (posit_word::supported<nbits, es>) {
+	if constexpr (posit_native::fused<nbits, es>) {
+		posit<nbits, es, bt> r;
+		return r.setbits(posit_native::fma<nbits, es>(a.code(), b.code(), c.code()));
+	}
+	else if constexpr (posit_word::supported<nbits, es>) {
 		posit<nbits, es, bt> r;
 		return r.setbits(posit_word::fma<nbits, es>(a.encoding(), b.encoding(), c.encoding()));
 	}
@@ -215,7 +220,12 @@ template<unsigned nbits, unsigned es, typename bt>
 posit<nbits, es, bt> fmma(const posit<nbits, es, bt>& a, const posit<nbits, es, bt>& b,
                           const posit<nbits, es, bt>& c, const posit<nbits, es, bt>& d,
                           bool opIsAdd = true) {
-	if constexpr (posit_word::supported<nbits, es>) {
+	if constexpr (posit_native::fused<nbits, es> && posit_native::narrow<nbits, es>) {
+		posit<nbits, es, bt> r;
+		const posit_native::code last = opIsAdd ? d.code() : posit_native::code(posit_word::negate<nbits>(d.code()));
+		return r.setbits(posit_native::fmma<nbits, es>(a.code(), b.code(), c.code(), last));
+	}
+	else if constexpr (posit_word::supported<nbits, es>) {
 		posit<nbits, es, bt> r;
 		const posit_word::word last = opIsAdd ? d.encoding() : posit_word::negate<nbits>(d.encoding());
 		return r.setbits(posit_word::fmma<nbits, es>(a.encoding(), b.encoding(), c.encoding(), last));
