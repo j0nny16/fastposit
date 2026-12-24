@@ -10,8 +10,8 @@
 //
 //   add, sub, mul, div, sqrt, fma, fmma   element by element, or with one value for all elements
 //   convert                               between posit configurations, float and double
-//   fdp, matmul                           fused: every result is the exact sum rounded once
-//   products                              the matrix kernel, for operands already decoded and for threads
+//   fused_sum, fdp, matmul                fused: every result is the exact sum rounded once
+//   products, product_sums                the matrix kernel, for operands already decoded and for threads
 //
 // The results are bit for bit those of the scalar operators and of the quire. Posits of 8, 16 and 32 bits
 // with es <= 3 use AVX2 and FMA when the processor has them, whatever the program is compiled for.
