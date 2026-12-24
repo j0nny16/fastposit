@@ -1,0 +1,22 @@
+#pragma once
+// batch.hpp: operations on whole arrays and matrices of posits
+//
+// Copyright (C) 2017 Stillwater Supercomputing, Inc.
+// SPDX-License-Identifier: MIT
+//
+// This file is part of the universal numbers project, which is released under an MIT Open Source license.
+//
+// Include it after posit.hpp. Everything is in namespace sw::universal::posit_batch:
+//
+//   add, sub, mul, div, sqrt, fma, fmma   element by element, or with one value for all elements
+//   convert                               between posit configurations, float and double
+//   dot, matmul                           fused: every result is the exact sum rounded once
+//   products                              the matrix kernel, for operands already decoded and for threads
+//
+// The results are bit for bit those of the scalar operators and of the quire. Posits of 8, 16 and 32 bits
+// with es <= 3 use AVX2 and FMA when the processor has them, whatever the program is compiled for.
+#include <universal/number/posit/posit.hpp>
+#include <universal/number/posit/batch/elementwise.hpp>
+#include <universal/number/posit/batch/products.hpp>
+#include <universal/number/posit/batch/dot.hpp>
+#include <universal/number/posit/batch/matmul.hpp>
