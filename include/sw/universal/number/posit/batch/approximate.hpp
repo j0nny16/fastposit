@@ -18,8 +18,8 @@
 // is, and where it is safe to use. The times are cycles of one core of an Intel Core i7-13700H with AVX2, for arrays in its
 // first cache, built with gcc. The columns are the numbers of bits and of exponent bits of the posits.
 //
-// Posits of up to 16 bits compute in floats, whose 24 bits are at least 10 more than those posits have, others in doubles.
-// Single operations and functions such as exp are not here, as the exact ones for arrays take no longer.
+// Posits of up to 16 bits and 2 exponent bits compute in floats, whose 24 bits are at least 10 more than those posits have,
+// others in doubles. Single operations and functions such as exp are not here, as the exact ones for arrays take no longer.
 //
 // The results do not depend on the compiler, nor on the processor, which uses AVX2 if it has it, nor on the place of an
 // element in its array: threads may share the rows and columns of a product and the elements of an array in any way.

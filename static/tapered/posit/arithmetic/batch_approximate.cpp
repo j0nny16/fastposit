@@ -16,6 +16,7 @@
 #include <universal/number/posit/posit.hpp>
 #include <universal/number/posit/batch/approximate.hpp>
 #include <universal/verification/test_suite.hpp>
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -102,9 +103,10 @@ namespace {
 			const std::vector<Posit> addend = Operands<Posit>(columns, round + 2000, withNaR);
 			const Posit* const c = round % 2 == 0 ? addend.data() : nullptr;
 			const View A{ a.data(), std::ptrdiff_t(turned_a ? 1 : K), std::ptrdiff_t(turned_a ? rows : 1) }, B{ b.data(), std::ptrdiff_t(turned_b ? 1 : columns), std::ptrdiff_t(turned_b ? K : 1) };
-			if (K > 2 && round % 3 == 0) {                                       // sums that cancel
-				for (std::size_t i = 0; i < rows; ++i) const_cast<Posit&>(A(i, 1)) = -A(i, 0);
-				for (std::size_t j = 0; j < columns; ++j) const_cast<Posit&>(B(1, j)) = B(0, j);
+			// terms that cancel in pairs leave the errors of the sums as results
+			if (round % 3 == 0) for (std::size_t k = 1; k < K; k += 2) {
+				for (std::size_t i = 0; i < rows; ++i) const_cast<Posit&>(A(i, k)) = -A(i, k - 1);
+				for (std::size_t j = 0; j < columns; ++j) const_cast<Posit&>(B(k, j)) = B(k - 1, j);
 			}
 			const std::size_t step = columns + round % 3;
 			const Posit guard(3);
@@ -139,21 +141,22 @@ namespace {
 		return nrOfFailedTests;
 	}
 
-	/// how often the results of matmul() differ from the exact ones, on the data the documentation speaks of
+	/// how often the results of matmul() differ from the exact ones, and by how much, on the data the documentation speaks of
 	template<typename Posit>
-	int VerifyShare(bool reportTestCases, double most) {
+	int VerifyShare(bool reportTestCases, double most, std::int64_t units) {
 		constexpr std::size_t n = 128, K = 400;
 		std::size_t differ = 0;
+		std::int64_t off = 0;
 		for (unsigned round = 0; round < 2; ++round) {
 			const std::vector<Posit> a = Normal<Posit>(n * K, 2 * round, 0.5), b = Normal<Posit>(K * n, 2 * round + 1, 0.5);
 			std::vector<Posit> r(n * n), exact(n * n);
 			posit_approximate::matmul(n, n, K, a.data(), b.data(), r.data());
 			posit_batch::matmul(n, n, K, a.data(), b.data(), exact.data());
-			for (std::size_t i = 0; i < n * n; ++i) differ += !(r[i] == exact[i]);
+			for (std::size_t i = 0; i < n * n; ++i) { differ += !(r[i] == exact[i]); off = std::max(off, Units(r[i], exact[i])); }
 		}
 		const double share = double(differ) / double(2 * n * n);
-		if (reportTestCases) std::cerr << type_tag(Posit()) << ": " << 100.0 * share << " percent of the entries differ\n";
-		return share > most;
+		if (reportTestCases) std::cerr << type_tag(Posit()) << ": " << 100.0 * share << " percent of the entries differ, by " << off << " units at most\n";
+		return (share > most) + (off > units);
 	}
 
 	/// posits as native numbers, which is exact, and native numbers as posits, which is one rounding
@@ -217,6 +220,9 @@ namespace {
 		};
 		const auto term = [](auto x, auto y) { return select(x != y, x * y, select(x <= 0.5, x, 0)) - 0.5 * y; };
 		const Posit guard(3);
+		const auto same_numbers = [](const std::vector<Real>& a, const std::vector<Real>& b) {
+			return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](Real x, Real y) { return x == y || (std::isnan(x) && std::isnan(y)); });
+		};
 		const auto check = [&](std::size_t n, bool withNaR) {
 			const std::vector<Posit> x = Operands<Posit>(n, unsigned(n), withNaR), y = Operands<Posit>(n, unsigned(n) + 1, withNaR), z = Operands<Posit>(n + 1, unsigned(n) + 2, withNaR);
 			std::vector<Posit> x1(n + 1, guard), y1(x1), x2(x1), y2(x1), x3(x), y3(y);
@@ -228,6 +234,11 @@ namespace {
 			posit_approximate::transform(half, everything, std::make_tuple(x3.data(), y3.data()), x3.data(), y3.data(), z.data());
 			posit_approximate::transform(n - half, everything, std::make_tuple(x3.data() + half, y3.data() + half), x3.data() + half, y3.data() + half, z.data() + half);
 			nrOfFailedTests += !Same(x1, x2) + !Same(y1, y2) + !Same(x1, x3) + !Same(y1, y3) + !(x1[n] == guard) + !(y1[n] == guard);
+			// before they are rounded, where the last bits show
+			std::vector<Real> a1(n), b1(n), a2(n), b2(n);
+			posit_approximate::transform(n, everything, std::make_tuple(a1.data(), b1.data()), x.data(), y.data(), z.data());
+			posit_approximate::transform_single<Real>(n, everything, std::make_tuple(a2.data(), b2.data()), x.data(), y.data(), z.data());
+			nrOfFailedTests += !same_numbers(a1, a2) + !same_numbers(b1, b2);
 			const double s = posit_approximate::sum(n, term, x.data(), z.data()), t = posit_approximate::sum_single<Real>(n, term, x.data(), z.data());
 			nrOfFailedTests += !(s == t || (std::isnan(s) && std::isnan(t)));
 		};
@@ -303,7 +314,7 @@ namespace {
 		const std::string tag = type_tag(Posit());
 		if constexpr (posit_approximate::has_matmul<Posit>) {
 			nrOfFailedTestCases += ReportTestResult(VerifyMatmul<Posit>(reportTestCases, 100), tag, "matrix products");
-			nrOfFailedTestCases += ReportTestResult(VerifyShare<Posit>(reportTestCases, 0.004), tag, "share of entries that differ");
+			nrOfFailedTestCases += ReportTestResult(VerifyShare<Posit>(reportTestCases, Posit::es == 2u ? 0.003 : 0.004, Posit::es == 2u ? 4 : 7), tag, "share of entries that differ");
 		}
 		int nrOfFailedTests = VerifyConversions<Posit, double>(reportTestCases);
 		if constexpr (posit_approximate::fits_single<Posit>) nrOfFailedTests += VerifyConversions<Posit, float>(reportTestCases);
@@ -355,6 +366,7 @@ try {
 #if REGRESSION_LEVEL_2
 	nrOfFailedTestCases += VerifyApproximate<posit< 8, 1>>(reportTestCases, 20000);
 	nrOfFailedTestCases += VerifyApproximate<posit< 8, 2>>(reportTestCases, 20000);
+	nrOfFailedTestCases += VerifyApproximate<posit<16, 0>>(reportTestCases, 100000);
 	nrOfFailedTestCases += VerifyApproximate<posit<16, 3, std::uint16_t>>(reportTestCases, 100000);
 #endif
 
