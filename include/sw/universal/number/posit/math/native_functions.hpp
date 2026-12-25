@@ -38,7 +38,8 @@ namespace sw { namespace universal { namespace posit_functions {
 
 	enum class function {
 		exp, exp2, exp10, expm1, log, log2, log10, log1p, sin, cos, tan, cot, sec, csc, asin, acos, atan, sinh, cosh, tanh, asinh, acosh, atanh,
-		atan2, hypot, pow       // of two numbers
+		atan2, hypot, pow,          // of two numbers
+		floor, ceil, trunc, round   // exact, for arrays
 	};
 
 	// how close a kernel comes to a function value: within 2^-correct_bits of it, relative. Single is for floats, whose
@@ -117,6 +118,7 @@ namespace sw { namespace universal { namespace posit_functions {
 
 	struct one_double {
 		using V = double;
+		static constexpr bool   array  = false;
 		static constexpr int    steps  = 64;
 		static constexpr bool   tables = true;
 		static constexpr double nan    = std::bit_cast<double>(posit_native::quiet_nan);

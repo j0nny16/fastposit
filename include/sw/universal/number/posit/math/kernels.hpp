@@ -10,13 +10,14 @@
 // The including file defines
 //   POSIT_KERNEL            how a function is declared
 //   POSIT_KERNEL_NAMESPACE  the namespace of the kernels, in sw::universal::posit_functions
-// and passes the lanes as L: V, one or more doubles, with + - * /, and
+// and passes the lanes as L: V, one or more numbers, with + - * /, array, whether many follow each other, and
 //   set(c)  fma(a, b, c) = a b + c  fnma(a, b, c) = c - a b  sqrt  abs  min  max   (a NaN in the last operand stays)
 //   copysign(a, b)    a >= 0 with the sign of b
 //   less(a, b)        a mask for select(mask, a, b), keep(mask, a), 0 elsewhere, and drop(mask, a), 0 there
 //   if_less(a, b, y)  y, or NaN where a < b does not hold
 //   flip_odd(x, k)    -x where k is odd        swap_odd(a, b, k)    exchanges a and b there
 //   power(k)          2^(k / steps)
+//   floor  ceil  trunc    for the functions of these names only
 //   split(x, e, m)    x = 2^e m, and returns 2^-e. With tables also the inverse of a number close to m, and the
 //                     logarithm of that number
 // where k is an integer in the lowest bits of a double, as adding shift leaves it there.
@@ -53,14 +54,25 @@ namespace sw { namespace universal { namespace posit_functions { namespace POSIT
 				return L::fma(part<first + half, count - half>(p, c), p[std::countr_zero(half)], part<first, half>(p, c));
 			}
 		}
+		// y x^count + c[count - 1] x^(count - 1) + ... + c[0]
+		template<std::size_t count, std::size_t n>
+		POSIT_KERNEL V one_by_one(V y, V x, const double (&c)[n]) noexcept {
+			if constexpr (count == 0u) return y;
+			else return one_by_one<count - 1u>(L::fma(y, x, L::set(c[count - 1u])), x, c);
+		}
+		// For one number the time counts until the result is there. In an array the next elements fill the waiting time, and
+		// the scheme with the fewest products is the fastest
 		template<std::size_t n>
 		POSIT_KERNEL V polynomial(V x, const double (&c)[n]) noexcept {
-			V p[4];
-			p[0] = x;
-			if constexpr (n > 2u) p[1] = x * x;
-			if constexpr (n > 4u) p[2] = p[1] * p[1];
-			if constexpr (n > 8u) p[3] = p[2] * p[2];
-			return part<0, n>(p, c);
+			if constexpr (L::array) return one_by_one<n - 1u>(L::set(c[n - 1u]), x, c);
+			else {
+				V p[4];
+				p[0] = x;
+				if constexpr (n > 2u) p[1] = x * x;
+				if constexpr (n > 4u) p[2] = p[1] * p[1];
+				if constexpr (n > 8u) p[3] = p[2] * p[2];
+				return part<0, n>(p, c);
+			}
 		}
 		template<std::size_t a, std::size_t b, std::size_t c>
 		POSIT_KERNEL V polynomial(V x, const double (&coarse)[a], const double (&quick)[b], const double (&fine)[c]) noexcept {
@@ -323,6 +335,11 @@ namespace sw { namespace universal { namespace posit_functions { namespace POSIT
 		}
 
 		/////////////////////////////////////////////////////////////////////////////////
+		// exact ones. Ties go away from zero: the sum with the number just below 1/2 reaches the next integer from 1/2 on
+
+		POSIT_KERNEL V round(V x) noexcept { return L::trunc(x + L::copysign(L::set(floats ? 0x1.fffffep-2 : 0x1.fffffffffffffp-2), x)); }
+
+		/////////////////////////////////////////////////////////////////////////////////
 		// functions of two numbers
 
 		POSIT_KERNEL V atan2(V y, V x) noexcept {
@@ -363,7 +380,11 @@ namespace sw { namespace universal { namespace posit_functions { namespace POSIT
 			else if constexpr (f == function::tanh)  return tanh(x);
 			else if constexpr (f == function::asinh) return asinh(x);
 			else if constexpr (f == function::acosh) return acosh(x);
-			else { static_assert(f == function::atanh); return atanh(x); }
+			else if constexpr (f == function::atanh) return atanh(x);
+			else if constexpr (f == function::floor) return L::floor(x);
+			else if constexpr (f == function::ceil)  return L::ceil(x);
+			else if constexpr (f == function::trunc) return L::trunc(x);
+			else { static_assert(f == function::round); return round(x); }
 		}
 		template<function f>
 		POSIT_KERNEL V of(V x, V y) noexcept {

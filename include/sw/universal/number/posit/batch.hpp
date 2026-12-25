@@ -10,7 +10,7 @@
 //
 //   add, sub, mul, div, sqrt, fma, fmma   element by element, or with one value for all elements
 //   convert                               between posit configurations, float and double
-//   exp, log, sin, tanh, ...              a mathematical function of every element
+//   exp, log, sin, tanh, pow, floor, ...  a mathematical function of every element, see batch/functions.hpp
 //   fused_sum, fdp, matmul                fused: every result is the exact sum rounded once
 //   products, product_sums                the matrix kernel, for operands already decoded and for threads
 //
