@@ -389,15 +389,27 @@ namespace sw { namespace universal { namespace posit_native {
 	template<unsigned nbits, unsigned es>
 	inline constexpr bool fused = supported<nbits, es> && (narrow<nbits, es> || fused_multiply_add);
 
-	// p + q rounded once, for doubles p and q, or for p + lost + q with |lost| <= 2^-53 |p|. NaN where that takes care
-	template<unsigned nbits, unsigned es, bool exact>
-	POSIT_NATIVE_INLINE double fused_sum(double p, double lost, double q) noexcept {
+	// A sum of a product p of two posits and a posit or another product q, both of them doubles, may be rounded to a double s
+	// first, with one exception: s = p, and p is halfway between two posits, where q decides. For let s be a point t where the
+	// nearest posit changes, neither p nor q, and p + q = t + d with 0 < |d| <= 2^(e - 53), e the exponent of s. A posit has
+	// at most f = digits - 1 fraction bits, a product 2 f + 1. So t and the larger of p and q are multiples of 2^(e - 2 - 2 f)
+	// and at least that far apart, the smaller one is more than half of that and has bits as low as those of d: at least
+	// 50 - 2 f fraction bits. That is more than f for f <= 16, and more than 2 f + 1 for f <= 12.
+	template<unsigned nbits, unsigned es, unsigned factors>   // of q
+	inline constexpr bool only_absorbed_terms_matter = digits<nbits, es> <= ((factors == 1u) ? 17 : 13);
+
+	// p + q rounded once, for doubles p and q, as the sum with an addend. NaN where that takes care
+	template<unsigned nbits, unsigned es, unsigned factors>
+	POSIT_NATIVE_INLINE double fused_sum(double p, double q) noexcept {
 		const double s      = p + q;
-		const double error  = sum_error(p, q, s);
 		const double addend = addend_of(rounding<nbits, es>.addend, s);
 		const double t      = s + addend;
-		const double room   = half_step(addend) - std::fabs(s - (t - addend));    // from s to the next change of the result
-		const bool   good   = exact ? (std::fabs(error) <= room) : ((std::fabs(error) + std::fabs(lost)) * 1024.0 <= room);
+		bool good;
+		if constexpr (only_absorbed_terms_matter<nbits, es, factors>) {
+			good = (s != p) | (q == 0.0);
+			if constexpr (factors == 2u) good &= (s != q) | (p == 0.0);
+		}
+		else good = std::fabs(s - (t - addend)) < half_step(addend);
 		return good ? t : std::bit_cast<double>(quiet_nan);
 	}
 
@@ -413,9 +425,17 @@ namespace sw { namespace universal { namespace posit_native {
 	template<unsigned nbits, unsigned es>
 	POSIT_NATIVE_INLINE code fma(code a, code b, code c) noexcept {
 		const double x = read<nbits, es>(a), y = read<nbits, es>(b), z = read<nbits, es>(c);
-		const double p = x * y;
-		const double t = fused_sum<nbits, es, narrow<nbits, es>>(p, narrow<nbits, es> ? 0.0 : std::fma(x, y, -p), z);
-		if (t != t) [[unlikely]] return complete_fma<nbits, es>(a, b, c);
+		double t;
+		if constexpr (narrow<nbits, es>) {
+			t = fused_sum<nbits, es, 1u>(x * y, z);
+			if (t != t) [[unlikely]] return complete_fma<nbits, es>(a, b, c);
+		}
+		else {
+			const double s = std::fma(x, y, z);      // rounded once, and wrong only halfway between two posits
+			const double addend = addend_of(rounding<nbits, es>.addend, s);
+			t = s + addend;
+			if (!(std::fabs(s - (t - addend)) < half_step(addend))) [[unlikely]] return complete_fma<nbits, es>(a, b, c);
+		}
 		return encoding_in<nbits>(t);
 	}
 
@@ -428,7 +448,7 @@ namespace sw { namespace universal { namespace posit_native {
 	template<unsigned nbits, unsigned es>
 	POSIT_NATIVE_INLINE code fmma(code a, code b, code c, code d) noexcept {
 		const double p = read<nbits, es>(a) * read<nbits, es>(b), q = read<nbits, es>(c) * read<nbits, es>(d);
-		const double t = fused_sum<nbits, es, true>(p, 0.0, q);
+		const double t = fused_sum<nbits, es, 2u>(p, q);
 		if (t != t) [[unlikely]] return complete_fmma<nbits, es>(a, b, c, d);
 		return encoding_in<nbits>(t);
 	}
