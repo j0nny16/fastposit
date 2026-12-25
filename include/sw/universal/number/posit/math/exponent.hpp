@@ -21,33 +21,53 @@ namespace sw { namespace universal {
 	template<unsigned nbits, unsigned es, typename bt>
 	posit<nbits, es, bt> exp(posit<nbits, es, bt> x) {
 		using Posit = posit<nbits, es, bt>;
-		if (x.isnar()) return x;
-		return posit_limbs::evaluate<Posit>([&] { return std::exp(static_cast<double>(x)); }, [&](unsigned W) { return exp(posit_limbs::argument(x, W)); }, posit_limbs::Saturation::both);
+		return posit_functions::evaluate<posit_functions::function::exp>(x, [](Posit a) {
+			if (a.isnar()) return a;
+			return posit_limbs::evaluate<Posit>([&] { return std::exp(static_cast<double>(a)); }, [&](unsigned W) { return exp(posit_limbs::argument(a, W)); }, posit_limbs::Saturation::both);
+		});
 	}
 
 	// 2^x
 	template<unsigned nbits, unsigned es, typename bt>
 	posit<nbits, es, bt> exp2(posit<nbits, es, bt> x) {
 		using Posit = posit<nbits, es, bt>;
-		if (x.isnar()) return x;
-		return posit_limbs::evaluate<Posit>([&] { return std::exp2(static_cast<double>(x)); }, [&](unsigned W) { return exp2(posit_limbs::argument(x, W)); }, posit_limbs::Saturation::both);
+		return posit_functions::evaluate<posit_functions::function::exp2>(x, [](Posit a) {
+			if (a.isnar()) return a;
+			if constexpr (posit_limbs::exact_doubles<nbits, es>) {
+				const double v = static_cast<double>(a);
+				if (std::fabs(v) < 1000.0 && v == std::trunc(v)) return Posit(std::ldexp(1.0, static_cast<int>(v)));
+			}
+			return posit_limbs::evaluate<Posit>([&] { return std::exp2(static_cast<double>(a)); }, [&](unsigned W) { return exp2(posit_limbs::argument(a, W)); }, posit_limbs::Saturation::both);
+		});
 	}
 
 	// 10^x
 	template<unsigned nbits, unsigned es, typename bt>
 	posit<nbits, es, bt> exp10(posit<nbits, es, bt> x) {
 		using Posit = posit<nbits, es, bt>;
-		if (x.isnar()) return x;
-		return posit_limbs::evaluate<Posit>([&] { return std::pow(10.0, static_cast<double>(x)); }, [&](unsigned W) { return exp10(posit_limbs::argument(x, W)); }, posit_limbs::Saturation::both);
+		return posit_functions::evaluate<posit_functions::function::exp10>(x, [](Posit a) {
+			if (a.isnar()) return a;
+			if constexpr (posit_limbs::exact_doubles<nbits, es>) {
+				const double v = static_cast<double>(a);
+				if (v >= 0.0 && v <= 22.0 && v == std::trunc(v)) {   // 5^22 has 52 bits
+					double power = 1.0;
+					for (int i = static_cast<int>(v); i > 0; --i) power *= 10.0;
+					return Posit(power);
+				}
+			}
+			return posit_limbs::evaluate<Posit>([&] { return std::pow(10.0, static_cast<double>(a)); }, [&](unsigned W) { return exp10(posit_limbs::argument(a, W)); }, posit_limbs::Saturation::both);
+		});
 	}
 
 	// e^x - 1, accurate for x near 0
 	template<unsigned nbits, unsigned es, typename bt>
 	posit<nbits, es, bt> expm1(posit<nbits, es, bt> x) {
 		using Posit = posit<nbits, es, bt>;
-		if (x.isnar()) return x;
-		// expm1 > -1: only an overflow leaves the range
-		return posit_limbs::evaluate<Posit>([&] { return std::expm1(static_cast<double>(x)); }, [&](unsigned W) { return expm1(posit_limbs::argument(x, W)); }, posit_limbs::Saturation::overflow);
+		return posit_functions::evaluate<posit_functions::function::expm1>(x, [](Posit a) {
+			if (a.isnar()) return a;
+			// expm1 > -1: only an overflow leaves the range
+			return posit_limbs::evaluate<Posit>([&] { return std::expm1(static_cast<double>(a)); }, [&](unsigned W) { return expm1(posit_limbs::argument(a, W)); }, posit_limbs::Saturation::overflow);
+		});
 	}
 
 }} // namespace sw::universal

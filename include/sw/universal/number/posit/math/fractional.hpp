@@ -11,7 +11,8 @@
 // the two operands' last bits, need not fit the posit at its own scale. Both are computed exactly in
 // efloat, whose fmod and remainder are exact for any quotient (#1783), and rounded once into the
 // posit. frac(x) = x - trunc(x) is exact: its bits are x's bits below the binary point, and a posit
-// below 1 has at least as many fraction bits at that scale as x had.
+// below 1 has at least as many fraction bits at that scale as x had. Up to 32 bits the doubles of the
+// processor hold all these numbers, and quotients of moderate size need one step (native_functions.hpp).
 #include <universal/number/posit/math/efloat_bridge.hpp>
 #include <universal/number/efloat/math/fractional.hpp>   // efloat's exact fmod and remainder
 #include <universal/number/posit/math/truncate.hpp>
@@ -22,27 +23,34 @@ namespace sw { namespace universal {
 	template<unsigned nbits, unsigned es, typename bt>
 	posit<nbits,es,bt> fmod(posit<nbits,es,bt> x, posit<nbits,es,bt> y) {
 		using Posit = posit<nbits, es, bt>;
-		if (x.isnar() || y.isnar() || y.iszero()) return Posit(SpecificValue::nar);
-		if (x.iszero()) return x;
-		Posit r;
-		return posit_limbs::from_efloat(r, fmod(posit_limbs::to_efloat(x), posit_limbs::to_efloat(y)));
+		return posit_functions::remainder<false>(x, y, [](Posit a, Posit b) {
+			if (a.isnar() || b.isnar() || b.iszero()) return Posit(SpecificValue::nar);
+			if (a.iszero()) return a;
+			Posit r;
+			return posit_limbs::from_efloat(r, fmod(posit_limbs::to_efloat(a), posit_limbs::to_efloat(b)));
+		});
 	}
 
 	// x - n y with n the integer nearest x / y, ties to even; NaR when either operand is NaR or y is 0
 	template<unsigned nbits, unsigned es, typename bt>
 	posit<nbits,es,bt> remainder(posit<nbits,es,bt> x, posit<nbits,es,bt> y) {
 		using Posit = posit<nbits, es, bt>;
-		if (x.isnar() || y.isnar() || y.iszero()) return Posit(SpecificValue::nar);
-		if (x.iszero()) return x;
-		Posit r;
-		return posit_limbs::from_efloat(r, remainder(posit_limbs::to_efloat(x), posit_limbs::to_efloat(y)));
+		return posit_functions::remainder<true>(x, y, [](Posit a, Posit b) {
+			if (a.isnar() || b.isnar() || b.iszero()) return Posit(SpecificValue::nar);
+			if (a.iszero()) return a;
+			Posit r;
+			return posit_limbs::from_efloat(r, remainder(posit_limbs::to_efloat(a), posit_limbs::to_efloat(b)));
+		});
 	}
 
 	// the fractional part, x - trunc(x), with the sign of x
 	template<unsigned nbits, unsigned es, typename bt>
 	posit<nbits,es,bt> frac(posit<nbits,es,bt> x) {
-		if (x.isnar()) return x;
-		return x - trunc(x);
+		using Posit = posit<nbits, es, bt>;
+		return posit_functions::fraction(x, [](Posit a) {
+			if (a.isnar()) return a;
+			return a - trunc(a);
+		});
 	}
 
 }} // namespace sw::universal

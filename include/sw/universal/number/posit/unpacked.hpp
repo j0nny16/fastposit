@@ -180,6 +180,10 @@ namespace posit_unpacked {
 		POSIT_NATIVE_INLINE static bool isnar(storage x) noexcept { return x != x; }
 		POSIT_NATIVE_INLINE static bool equal(storage x, storage y) noexcept { return (x == y) | ((x != x) & (y != y)); }
 		POSIT_NATIVE_INLINE static bool less(storage x, storage y) noexcept { return (y == y) & !(x >= y); }      // NaR is less than every number
+		// NaR if x or y is NaR
+		POSIT_NATIVE_INLINE static storage min(storage x, storage y) noexcept { const double r = (x < y) ? x : y; return (x != x) ? x : r; }
+		POSIT_NATIVE_INLINE static storage max(storage x, storage y) noexcept { const double r = (x > y) ? x : y; return (x != x) ? x : r; }
+		POSIT_NATIVE_INLINE static storage copysign(storage x, storage y) noexcept { const double r = std::copysign(x, y + 0.0); return (y != y) ? y : r; }
 	};
 
 	template<unsigned nbits, unsigned es, typename bt>
@@ -201,6 +205,9 @@ namespace posit_unpacked {
 		POSIT_NATIVE_INLINE static bool isnar(storage x) noexcept { return x == posit_native::nar<nbits>; }
 		POSIT_NATIVE_INLINE static bool equal(storage x, storage y) noexcept { return x == y; }
 		POSIT_NATIVE_INLINE static bool less(storage x, storage y) noexcept { return extended(x) < extended(y); }
+		POSIT_NATIVE_INLINE static storage min(storage x, storage y) noexcept { return universal::min(to(x), to(y)).code(); }
+		POSIT_NATIVE_INLINE static storage max(storage x, storage y) noexcept { return universal::max(to(x), to(y)).code(); }
+		POSIT_NATIVE_INLINE static storage copysign(storage x, storage y) noexcept { return universal::copysign(to(x), to(y)).code(); }
 	};
 
 	template<unsigned nbits, unsigned es, typename bt>
@@ -221,6 +228,9 @@ namespace posit_unpacked {
 		static bool isnar(const storage& x) noexcept { return x.isnar(); }
 		static bool equal(const storage& x, const storage& y) noexcept { return x == y; }
 		static bool less(const storage& x, const storage& y) noexcept { return x < y; }
+		static storage min(const storage& x, const storage& y) { return universal::min(x, y); }
+		static storage max(const storage& x, const storage& y) { return universal::max(x, y); }
+		static storage copysign(const storage& x, const storage& y) { return universal::copysign(x, y); }
 	};
 
 } // namespace posit_unpacked
@@ -237,6 +247,33 @@ class unpacked<posit<_nbits, _es, bt>> {
 
 	struct raw {};
 	POSIT_NATIVE_INLINE unpacked(raw, const typename A::storage& value) noexcept : x(value) {}
+
+	// The mathematical functions of values are in math/native_functions.hpp. They call the function of posits, general, for
+	// the few arguments that a double does not decide. The other two forms always do
+	static constexpr bool holds_value = posit_unpacked::form_of<_nbits, _es> == posit_unpacked::form::value;
+
+	template<posit_functions::function f, typename General, typename... Unpacked>
+	POSIT_NATIVE_INLINE static unpacked evaluate(General general, const Unpacked&... a) {
+		if constexpr (!holds_value) return general(a.pack()...);
+		else if constexpr (f == posit_functions::function::atan2) return unpacked(raw{}, posit_functions::evaluate_values<f, posit_type>(general, double(a)...));   // -0 would be another argument
+		else return unpacked(raw{}, posit_functions::evaluate_values<f, posit_type>(general, a.x...));
+	}
+	template<typename Exponent>
+	POSIT_NATIVE_INLINE static unpacked to_the_power(const unpacked& a, Exponent y) {
+		const auto general = [](posit_type p, Exponent q) { return pow(p, q); };
+		if constexpr (holds_value) return unpacked(raw{}, posit_functions::power_values<posit_type>(general, a.x, y));
+		else return general(a.pack(), y);
+	}
+	template<posit_functions::direction d, typename General>
+	POSIT_NATIVE_INLINE static unpacked to_integer(General general, const unpacked& a) {
+		if constexpr (holds_value) return unpacked(raw{}, posit_functions::to_integer<d>(a.x));
+		else return general(a.pack());
+	}
+	template<bool nearest, typename General>
+	POSIT_NATIVE_INLINE static unpacked rest(General general, const unpacked& a, const unpacked& b) {
+		if constexpr (holds_value) return unpacked(raw{}, posit_functions::remainder_values<nearest, posit_type>(general, a.x, b.x));
+		else return general(a.pack(), b.pack());
+	}
 public:
 	using posit_type = posit<_nbits, _es, bt>;
 	static constexpr unsigned nbits = _nbits;
@@ -296,6 +333,66 @@ public:
 	POSIT_NATIVE_INLINE friend unpacked fma(const unpacked& a, const unpacked& b, const unpacked& c) { return unpacked(raw{}, A::fma(a.x, b.x, c.x)); }
 	friend unpacked fmma(const unpacked& a, const unpacked& b, const unpacked& c, const unpacked& d, bool opIsAdd = true) { return universal::fmma(a.pack(), b.pack(), c.pack(), d.pack(), opIsAdd); }
 
+	POSIT_NATIVE_INLINE friend unpacked min(const unpacked& a, const unpacked& b) { return unpacked(raw{}, A::min(a.x, b.x)); }
+	POSIT_NATIVE_INLINE friend unpacked max(const unpacked& a, const unpacked& b) { return unpacked(raw{}, A::max(a.x, b.x)); }
+	POSIT_NATIVE_INLINE friend unpacked copysign(const unpacked& a, const unpacked& b) { return unpacked(raw{}, A::copysign(a.x, b.x)); }
+
+	// the functions that are calls take their arguments in registers
+#define POSIT_UNPACKED_FUNCTION(name) \
+	friend unpacked name(unpacked a) { return evaluate<posit_functions::function::name>([](posit_type p) { return name(p); }, a); }
+#define POSIT_UNPACKED_FUNCTION_OF_TWO(name) \
+	friend unpacked name(unpacked a, unpacked b) { return evaluate<posit_functions::function::name>([](posit_type p, posit_type q) { return name(p, q); }, a, b); }
+#define POSIT_UNPACKED_INTEGER(name) \
+	friend unpacked name(unpacked a) { return to_integer<posit_functions::direction::name>([](posit_type p) { return name(p); }, a); }
+#define POSIT_UNPACKED_THROUGH_POSIT(name) \
+	friend unpacked name(unpacked a) { return name(a.pack()); }
+	POSIT_UNPACKED_FUNCTION(exp)
+	POSIT_UNPACKED_FUNCTION(exp2)
+	POSIT_UNPACKED_FUNCTION(exp10)
+	POSIT_UNPACKED_FUNCTION(expm1)
+	POSIT_UNPACKED_FUNCTION(log)
+	POSIT_UNPACKED_FUNCTION(log2)
+	POSIT_UNPACKED_FUNCTION(log10)
+	POSIT_UNPACKED_FUNCTION(log1p)
+	POSIT_UNPACKED_FUNCTION(sin)
+	POSIT_UNPACKED_FUNCTION(cos)
+	POSIT_UNPACKED_FUNCTION(tan)
+	POSIT_UNPACKED_FUNCTION(cot)
+	POSIT_UNPACKED_FUNCTION(sec)
+	POSIT_UNPACKED_FUNCTION(csc)
+	POSIT_UNPACKED_FUNCTION(asin)
+	POSIT_UNPACKED_FUNCTION(acos)
+	POSIT_UNPACKED_FUNCTION(atan)
+	POSIT_UNPACKED_FUNCTION(sinh)
+	POSIT_UNPACKED_FUNCTION(cosh)
+	POSIT_UNPACKED_FUNCTION(tanh)
+	POSIT_UNPACKED_FUNCTION(asinh)
+	POSIT_UNPACKED_FUNCTION(acosh)
+	POSIT_UNPACKED_FUNCTION(atanh)
+	POSIT_UNPACKED_FUNCTION_OF_TWO(atan2)
+	POSIT_UNPACKED_FUNCTION_OF_TWO(hypot)
+	POSIT_UNPACKED_INTEGER(floor)
+	POSIT_UNPACKED_INTEGER(ceil)
+	POSIT_UNPACKED_INTEGER(trunc)
+	POSIT_UNPACKED_INTEGER(round)
+	POSIT_UNPACKED_THROUGH_POSIT(frac)
+	POSIT_UNPACKED_THROUGH_POSIT(erf)
+	POSIT_UNPACKED_THROUGH_POSIT(erfc)
+	POSIT_UNPACKED_THROUGH_POSIT(tgamma)
+	POSIT_UNPACKED_THROUGH_POSIT(lgamma)
+#undef POSIT_UNPACKED_FUNCTION
+#undef POSIT_UNPACKED_FUNCTION_OF_TWO
+#undef POSIT_UNPACKED_INTEGER
+#undef POSIT_UNPACKED_THROUGH_POSIT
+	friend unpacked pow(unpacked a, unpacked b) {
+		if constexpr (holds_value) return to_the_power(a, b.x);
+		else return pow(a.pack(), b.pack());
+	}
+	friend unpacked pow(unpacked a, int y) { return to_the_power(a, y); }
+	friend unpacked pow(unpacked a, double y) { return to_the_power(a, y); }      // y itself, not the posit next to it
+	friend unpacked fmod(unpacked a, unpacked b) { return rest<false>([](posit_type p, posit_type q) { return fmod(p, q); }, a, b); }
+	friend unpacked remainder(unpacked a, unpacked b) { return rest<true>([](posit_type p, posit_type q) { return remainder(p, q); }, a, b); }
+
 	friend bool isnan(const unpacked& a) noexcept { return a.isnar(); }
 	friend bool isnar(const unpacked& a) noexcept { return a.isnar(); }
 	friend bool isinf(const unpacked&) noexcept { return false; }
@@ -309,49 +406,6 @@ public:
 template<typename T> struct is_unpacked_trait : std::false_type {};
 template<typename Posit> struct is_unpacked_trait<unpacked<Posit>> : std::true_type {};
 template<typename T> inline constexpr bool is_unpacked = is_unpacked_trait<T>::value;
-
-///////////////////////////////////////////////////////////////////////////////
-// the mathematical functions, those of the posit
-
-#define POSIT_UNPACKED_UNARY(function) \
-	template<unsigned nbits, unsigned es, typename bt> \
-	inline unpacked<posit<nbits, es, bt>> function(const unpacked<posit<nbits, es, bt>>& a) { return function(a.pack()); }
-#define POSIT_UNPACKED_BINARY(function) \
-	template<unsigned nbits, unsigned es, typename bt> \
-	inline unpacked<posit<nbits, es, bt>> function(const unpacked<posit<nbits, es, bt>>& a, const unpacked<posit<nbits, es, bt>>& b) { return function(a.pack(), b.pack()); }
-POSIT_UNPACKED_UNARY(exp)
-POSIT_UNPACKED_UNARY(exp2)
-POSIT_UNPACKED_UNARY(exp10)
-POSIT_UNPACKED_UNARY(expm1)
-POSIT_UNPACKED_UNARY(log)
-POSIT_UNPACKED_UNARY(log2)
-POSIT_UNPACKED_UNARY(log10)
-POSIT_UNPACKED_UNARY(log1p)
-POSIT_UNPACKED_UNARY(sin)
-POSIT_UNPACKED_UNARY(cos)
-POSIT_UNPACKED_UNARY(tan)
-POSIT_UNPACKED_UNARY(asin)
-POSIT_UNPACKED_UNARY(acos)
-POSIT_UNPACKED_UNARY(atan)
-POSIT_UNPACKED_UNARY(sinh)
-POSIT_UNPACKED_UNARY(cosh)
-POSIT_UNPACKED_UNARY(tanh)
-POSIT_UNPACKED_UNARY(asinh)
-POSIT_UNPACKED_UNARY(acosh)
-POSIT_UNPACKED_UNARY(atanh)
-POSIT_UNPACKED_UNARY(floor)
-POSIT_UNPACKED_UNARY(ceil)
-POSIT_UNPACKED_UNARY(trunc)
-POSIT_UNPACKED_UNARY(round)
-POSIT_UNPACKED_BINARY(pow)
-POSIT_UNPACKED_BINARY(atan2)
-POSIT_UNPACKED_BINARY(hypot)
-POSIT_UNPACKED_BINARY(fmod)
-POSIT_UNPACKED_BINARY(min)
-POSIT_UNPACKED_BINARY(max)
-POSIT_UNPACKED_BINARY(copysign)
-#undef POSIT_UNPACKED_UNARY
-#undef POSIT_UNPACKED_BINARY
 
 }} // namespace sw::universal
 

@@ -20,32 +20,40 @@ namespace sw { namespace universal {
 	template<unsigned nbits, unsigned es, typename bt>
 	posit<nbits, es, bt> log(posit<nbits, es, bt> x) {
 		using Posit = posit<nbits, es, bt>;
-		if (x.isnar()) return x;
-		return posit_limbs::evaluate<Posit>([&] { return std::log(static_cast<double>(x)); }, [&](unsigned W) { return log(posit_limbs::argument(x, W)); }, posit_limbs::Saturation::none);
+		return posit_functions::evaluate<posit_functions::function::log>(x, [](Posit a) {
+			if (a.isnar()) return a;
+			return posit_limbs::evaluate<Posit>([&] { return std::log(static_cast<double>(a)); }, [&](unsigned W) { return log(posit_limbs::argument(a, W)); }, posit_limbs::Saturation::none);
+		});
 	}
 
 	// the binary logarithm
 	template<unsigned nbits, unsigned es, typename bt>
 	posit<nbits, es, bt> log2(posit<nbits, es, bt> x) {
 		using Posit = posit<nbits, es, bt>;
-		if (x.isnar()) return x;
-		return posit_limbs::evaluate<Posit>([&] { return std::log2(static_cast<double>(x)); }, [&](unsigned W) { return log2(posit_limbs::argument(x, W)); }, posit_limbs::Saturation::none);
+		return posit_functions::evaluate<posit_functions::function::log2>(x, [](Posit a) {
+			if (a.isnar()) return a;
+			return posit_limbs::evaluate<Posit>([&] { return std::log2(static_cast<double>(a)); }, [&](unsigned W) { return log2(posit_limbs::argument(a, W)); }, posit_limbs::Saturation::none);
+		});
 	}
 
 	// the common logarithm
 	template<unsigned nbits, unsigned es, typename bt>
 	posit<nbits, es, bt> log10(posit<nbits, es, bt> x) {
 		using Posit = posit<nbits, es, bt>;
-		if (x.isnar()) return x;
-		return posit_limbs::evaluate<Posit>([&] { return std::log10(static_cast<double>(x)); }, [&](unsigned W) { return log10(posit_limbs::argument(x, W)); }, posit_limbs::Saturation::none);
+		return posit_functions::evaluate<posit_functions::function::log10>(x, [](Posit a) {
+			if (a.isnar()) return a;
+			return posit_limbs::evaluate<Posit>([&] { return std::log10(static_cast<double>(a)); }, [&](unsigned W) { return log10(posit_limbs::argument(a, W)); }, posit_limbs::Saturation::none);
+		});
 	}
 
 	// log(1 + x), accurate for x near 0
 	template<unsigned nbits, unsigned es, typename bt>
 	posit<nbits, es, bt> log1p(posit<nbits, es, bt> x) {
 		using Posit = posit<nbits, es, bt>;
-		if (x.isnar()) return x;
-		return posit_limbs::evaluate<Posit>([&] { return std::log1p(static_cast<double>(x)); }, [&](unsigned W) { return log1p(posit_limbs::argument(x, W)); }, posit_limbs::Saturation::none);
+		return posit_functions::evaluate<posit_functions::function::log1p>(x, [](Posit a) {
+			if (a.isnar()) return a;
+			return posit_limbs::evaluate<Posit>([&] { return std::log1p(static_cast<double>(a)); }, [&](unsigned W) { return log1p(posit_limbs::argument(a, W)); }, posit_limbs::Saturation::none);
+		});
 	}
 
 }} // namespace sw::universal

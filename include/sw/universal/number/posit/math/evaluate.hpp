@@ -25,8 +25,8 @@
 // first (evaluate() with an approximation). The <cmath> functions are good to a few units in the last
 // place, 2^-50 relative; decided() allows them 2^-44, and applies the same test: when both ends of that
 // interval round to the same posit, so does the exact result. The interval holds a posit tie point about
-// once in 2^15 calls for posit<32,2>, and more rarely for narrower posits. Those calls, and a NaN, are
-// left to efloat, so the result does not depend on which <cmath> it was.
+// once in 2^15 calls for posit<32,2>, and more rarely for narrower posits. Those calls are left to efloat,
+// so the result does not depend on which <cmath> it was. Most functions ask native_functions.hpp before.
 //
 // efloat's rounding mode and status flags are per thread; evaluate() rounds to nearest whatever the
 // mode, and leaves both as it found them. (The test's 1 ulp margin would hold a directed rounding's
@@ -34,6 +34,7 @@
 #include <cmath>
 #include <universal/number/posit/posit_word.hpp>
 #include <universal/number/posit/math/efloat_bridge.hpp>
+#include <universal/number/posit/math/native_functions.hpp>
 #include <universal/number/efloat/mathlib.hpp>
 
 namespace sw { namespace universal {
@@ -98,10 +99,26 @@ namespace sw { namespace universal {
 		inline bool decided(double y, Posit& p) {
 			const double size = std::fabs(y);
 			if (!(size > 1.0e-290 && size < 1.0e290)) return false;   // 0, subnormal, inf, NaN
-			const double margin = size * (1.0 / 17592186044416.0);    // 2^-44
-			p = Posit(y - margin);
-			return p == Posit(y + margin);
+			if constexpr (posit_native::supported<Posit::nbits, Posit::es>) {
+				posit_native::code c = 0;
+				const bool good = posit_functions::decided<44, Posit::nbits, Posit::es>(y, c);
+				p.setbits(c);
+				return good;
+			}
+			else {
+				const double margin = size * (1.0 / 17592186044416.0);    // 2^-44
+				p = Posit(y - margin);
+				return p == Posit(y + margin);
+			}
 		}
+
+		// what an approximation returns that decides nothing
+		inline constexpr double undecided = 1.0e300;
+
+		// An exact result on a tie point: no margin decides it, and efloat would try all its precisions. So a
+		// function with such results looks for them first. They have few bits, so a double holds them
+		template<unsigned nbits, unsigned es>
+		inline constexpr bool exact_doubles = posit_word::fits_double<nbits, es> && posit_word::max_scale<nbits, es> <= 500;
 
 		// the same, where approximation() returns f in double precision
 		template<typename Posit, typename Approximation, typename Function>
@@ -110,10 +127,14 @@ namespace sw { namespace universal {
 				const double y = static_cast<double>(approximation());
 				Posit p;
 				if (decided(y, p)) return p;
-				// a posit whose square is still a normal double: an inf is an overflow, and a 0 either an
-				// underflow, in a function that is never 0, or exact
+				// a posit whose square is still a normal double: a NaN is an argument outside the domain, an inf a
+				// pole or an overflow, and a 0 either an underflow, in a function that is never 0, or exact
 				if constexpr (posit_word::max_scale<Posit::nbits, Posit::es> <= 500) {
-					if (std::isinf(y) && saturation != Saturation::none) return Posit(y < 0.0 ? SpecificValue::maxneg : SpecificValue::maxpos);
+					if (std::isnan(y)) return Posit(SpecificValue::nar);
+					if (std::isinf(y)) {
+						if (saturation == Saturation::none) return Posit(SpecificValue::nar);
+						return Posit(y < 0.0 ? SpecificValue::maxneg : SpecificValue::maxpos);
+					}
 					if (y == 0.0) {
 						if (saturation != Saturation::both) return Posit(SpecificValue::zero);
 						return Posit(std::signbit(y) ? SpecificValue::minneg : SpecificValue::minpos);
