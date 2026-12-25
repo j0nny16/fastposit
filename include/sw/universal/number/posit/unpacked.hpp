@@ -163,7 +163,7 @@ namespace posit_unpacked {
 
 		POSIT_NATIVE_INLINE static storage fma(storage x, storage y, storage z) noexcept {
 			if constexpr (!posit_native::fused<nbits, es>) return from(universal::fma(to(x), to(y), to(z)));
-			else if constexpr (posit_native::only_absorbed_terms_matter<nbits, es, 1u>) {
+			else if constexpr (posit_native::only_absorbed_terms_matter<nbits, es>) {
 				const double p = x * y, s = p + z, m = addend_of(s), r = (s + m) - m;
 				if ((r != r) | ((s == p) & (z != 0.0))) [[unlikely]] return nearest_fma<nbits, es>(x, y, z);
 				return r;

@@ -406,28 +406,32 @@ namespace sw { namespace universal { namespace posit_native {
 	template<unsigned nbits, unsigned es>
 	inline constexpr bool fused = supported<nbits, es> && (narrow<nbits, es> || fused_multiply_add);
 
-	// A sum of a product p of two posits and a posit or another product q, both of them doubles, may be rounded to a double s
-	// first, with one exception: s = p, and p is halfway between two posits, where q decides. For let s be a point t where the
-	// nearest posit changes, neither p nor q, and p + q = t + d with 0 < |d| <= 2^(e - 53), e the exponent of s. A posit has
-	// at most f = digits - 1 fraction bits, a product 2 f + 1. So t and the larger of p and q are multiples of 2^(e - 2 - 2 f)
-	// and at least that far apart, the smaller one is more than half of that and has bits as low as those of d: at least
-	// 50 - 2 f fraction bits. That is more than f for f <= 16, and more than 2 f + 1 for f <= 12.
-	template<unsigned nbits, unsigned es, unsigned factors>   // of q
-	inline constexpr bool only_absorbed_terms_matter = digits<nbits, es> <= ((factors == 1u) ? 17 : 13);
+	// whether a sum of two products of posits is a double: all are multiples of minpos^2, and at most 2 maxpos^2
+	template<unsigned nbits, unsigned es>
+	inline constexpr bool sums_are_exact = 4 * posit_word::max_scale<nbits, es> + 1 <= DBL_MANT_DIG;
 
-	// p + q rounded once, for doubles p and q, as the sum with an addend. NaN where that takes care
-	template<unsigned nbits, unsigned es, unsigned factors>
+	// The sum of a product p of two posits and a posit q, both of them doubles, may be rounded to a double s first, with one
+	// exception: s = p, and p is halfway between two posits, where q decides. For let s be a point t where the nearest posit
+	// changes, neither p nor q, and p + q = t + d with 0 < |d| <= 2^(e - 53), e the exponent of s. A posit has at most
+	// f = digits - 1 fraction bits, a product 2 f + 1. So t and the larger of p and q are multiples of 2^(e - 2 - 2 f) and at
+	// least that far apart, the smaller one is more than half of that and has bits as low as those of d: at least 50 - 2 f
+	// fraction bits. That is more than f for f <= 16. A second product may have 2 f + 1
+	template<unsigned nbits, unsigned es>
+	inline constexpr bool only_absorbed_terms_matter = digits<nbits, es> <= 17;
+
+	// p + q rounded once, for products p and q or a posit q, as the sum with an addend. NaN where that takes care
+	template<unsigned nbits, unsigned es, unsigned factors>   // of q
 	POSIT_NATIVE_INLINE double fused_sum(double p, double q) noexcept {
 		const double s      = p + q;
 		const double addend = addend_of(rounding<nbits, es>.addend, s);
 		const double t      = s + addend;
-		bool good;
-		if constexpr (only_absorbed_terms_matter<nbits, es, factors>) {
-			good = (s != p) | (q == 0.0);
-			if constexpr (factors == 2u) good &= (s != q) | (p == 0.0);
+		if constexpr (sums_are_exact<nbits, es>) return t;
+		else {
+			bool good;
+			if constexpr (factors == 1u && only_absorbed_terms_matter<nbits, es>) good = (s != p) | (q == 0.0);
+			else good = std::fabs(s - (t - addend)) < half_step(addend);
+			return good ? t : std::bit_cast<double>(quiet_nan);
 		}
-		else good = std::fabs(s - (t - addend)) < half_step(addend);
-		return good ? t : std::bit_cast<double>(quiet_nan);
 	}
 
 	// a * b + c, rounded once
