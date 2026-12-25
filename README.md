@@ -27,7 +27,9 @@ batch::add(n, a, b, out);                                    // a, b, out: Posit
 batch::matmul(rows, columns, K, a, b, out);                  // every entry an exact sum, rounded once
 ```
 
-Compile with `-O3 -march=native`. Without it the results are the same, but slower.
+Compile with `-O3 -march=native`. Without it the results are the same, but slower. Projects that link the CMake target
+`universal::universal` from this folder get `-march=native` on their own; `-DUNIVERSAL_NATIVE=OFF` leaves it out, for
+programs that other computers can run.
 
 `sw::universal::unpacked<Posit>` (`universal/number/posit/unpacked.hpp`) keeps intermediate values decoded: same
 results, two to three times as fast in long scalar computations with 16 and 32 bits.
@@ -41,7 +43,7 @@ posit arithmetic, so it has to be asked for by name.
 cmake -B build && cmake --build build -j 6 && ctest --test-dir build -j 8
 ```
 
-`-DUNIVERSAL_NATIVE=ON` builds them for the processor at hand, which adds the vector code.
+They are built for the processor at hand; `-DUNIVERSAL_NATIVE=OFF` builds them for any.
 
 ## License
 
