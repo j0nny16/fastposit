@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <vector>
 #include <universal/number/posit/batch/integer_products.hpp>
+#include <universal/number/posit/batch/portable_products.hpp>
 #include <universal/number/posit/batch/products.hpp>
 
 namespace sw { namespace universal { namespace posit_batch {
@@ -78,6 +79,28 @@ namespace sw { namespace universal { namespace posit_batch {
 			}
 		}
 #endif
+		if constexpr (posit_portable::supported<nbits, es>) {
+			// all numbers of both operands without gaps, line by line
+			const auto numbers = [](const matrix_view<Posit>& m, std::size_t height, std::size_t width) {
+				posit_portable::values v(height * width);
+				std::vector<Posit> line(width);
+				for (std::size_t i = 0; i < height; ++i) {
+					for (std::size_t k = 0; k < width; ++k) line[k] = m(i, k);
+					v.put(line.data(), width, i * width);
+				}
+				return v;
+			};
+			const auto offsets = [](std::size_t n, std::size_t step) {
+				std::vector<std::ptrdiff_t> to(n);
+				for (std::size_t i = 0; i < n; ++i) to[i] = std::ptrdiff_t(i * step);
+				return to;
+			};
+			const posit_portable::values x = numbers(a, rows, K), y = numbers(b, K, columns);
+			const std::vector<std::ptrdiff_t> a_row = offsets(rows, K), a_column = offsets(K, 1), b_row = offsets(columns, 1), b_column = offsets(K, columns), out_row = offsets(rows, out_step);
+			const posit_portable::products<nbits, es, bt> p({ y, b_row.data(), b_column.data() }, columns, K, c);
+			p.run({ x, a_row.data(), a_column.data() }, 0, rows, out, out_row.data(), 1);
+			return;
+		}
 		for (std::size_t i = 0; i < rows; ++i) {
 			for (std::size_t j = 0; j < columns; ++j) {
 				quire<Posit> q;
