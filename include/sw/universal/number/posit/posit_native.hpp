@@ -37,6 +37,8 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
+#include <limits>
+#include <type_traits>
 #include <universal/number/posit/posit_word.hpp>
 #if defined(__SSE2__) || defined(_M_X64)
 #include <emmintrin.h>
@@ -123,20 +125,27 @@ namespace sw { namespace universal { namespace posit_native {
 	/////////////////////////////////////////////////////////////////////////////////
 	// from a double to an encoding
 
-	// the number to add to a double, by its 12 leading bits. NaN for infinities and NaN
-	template<unsigned nbits, unsigned es>
+	// The number to add to a native one, by the sign and the exponent of that, which are its leading bits. Where no number is
+	// large enough, all of a binade have one encoding. Then this is a NaN that carries it, and so is the sum: the code for
+	// single numbers asks for NaN and goes another way, and that for vectors takes the encoding. Infinities and NaN have NaR.
+	// Zero and the numbers below the normal ones share an entry, which is for zero, or with tiny for those numbers
+	template<unsigned nbits, unsigned es, typename Real = double, bool tiny = false>
 	struct rounding_table {
-		double addend[4096];
+		using Bits = std::conditional_t<sizeof(Real) == 4u, std::uint32_t, std::uint64_t>;
+		static constexpr int mantissa = std::numeric_limits<Real>::digits - 1, bias = std::numeric_limits<Real>::max_exponent - 1;
+		static constexpr int binades  = 2 * (bias + 1);
+		alignas(64) Real addend[2 * binades];
 
 		constexpr rounding_table() noexcept : addend{} {
 			constexpr int  limit = int(posit_word::max_scale<nbits, es>);
 			constexpr word one   = word(1) << 62;
-			for (int exponent = 0; exponent < 2048; ++exponent) {
-				const int e = exponent - 1023;
-				word first = 0;       // the encoding that a sum with the mantissa 3 * 2^51 stands for
-				int  unit  = e + 2;   // the logarithm of the spacing: with this one, every s of the range rounds to 0 steps
-				if (e >= limit) first = posit_word::maxpos<nbits>;
-				else if (e < -limit) first = (exponent == 0) ? 0u : 1u;
+			for (int exponent = 0; exponent < binades; ++exponent) {
+				const int e = exponent - bias;
+				word first = 0;       // the encoding that a sum with the mantissa 1.5 stands for
+				int  unit  = e + 2;   // the logarithm of the spacing: with this one, every number of the binade rounds to 0 steps
+				if (exponent == binades - 1) first = posit_word::nar<nbits>;
+				else if (e >= limit) first = posit_word::maxpos<nbits>;
+				else if (e < -limit) first = (exponent == 0 && !tiny) ? 0u : 1u;
 				else {
 					const word at = posit_word::encode<nbits, es>(e, posit_word::sword(one));
 					const int  k  = e >> es;
@@ -146,7 +155,7 @@ namespace sw { namespace universal { namespace posit_native {
 						first = at - (word(1) << f);
 					}
 					else {
-						// posits are powers of two, further apart: either one encoding for the whole range, or 2^e is
+						// posits are powers of two, further apart: either one encoding for the whole binade, or 2^e is
 						// halfway between two of them
 						const word above = posit_word::encode<nbits, es>(e, posit_word::sword(one + 1u));
 						const word below = posit_word::encode<nbits, es>(e - 1, posit_word::sword(one + (one - 1u)));
@@ -154,17 +163,16 @@ namespace sw { namespace universal { namespace posit_native {
 						first = below;
 					}
 				}
-				if (exponent == 2047 || unit + 52 > 1023) {   // no finite number is large enough
-					addend[exponent] = addend[exponent + 2048] = std::bit_cast<double>(quiet_nan);
-					continue;
-				}
-				const word binade = word(unit + 52 + 1023) << 52;
-				addend[exponent]        = std::bit_cast<double>(binade + (word(1) << 51) + first);
-				addend[exponent + 2048] = std::bit_cast<double>(binade + (word(1) << 51) - first);
+				const bool finite = unit + mantissa <= bias;
+				const Bits start  = finite ? Bits((Bits(unit + mantissa + bias) << mantissa) + (Bits(1) << (mantissa - 1)))
+				                           : std::bit_cast<Bits>(std::numeric_limits<Real>::quiet_NaN());
+				addend[exponent]           = std::bit_cast<Real>(Bits(start + first));
+				addend[exponent + binades] = std::bit_cast<Real>(Bits(finite ? start - first : start + ((word(0) - first) & posit_word::mask<nbits>)));
 			}
 		}
 	};
-	template<unsigned nbits, unsigned es> inline constexpr rounding_table<nbits, es> rounding{};
+	template<unsigned nbits, unsigned es, typename Real = double, bool tiny = false>
+	inline constexpr rounding_table<nbits, es, Real, tiny> rounding{};
 
 	POSIT_NATIVE_INLINE double addend_of(const double* table, double s) noexcept { return table[std::bit_cast<word>(s) >> 52]; }
 

@@ -501,17 +501,7 @@ namespace sw { namespace universal { namespace posit_batch {
 		for (; i < rows; ++i) for (std::size_t j = 0; j < columns; ++j) out.data[row[i] + std::ptrdiff_t(j) * out.column] = encodings[i * stride + j];
 	}
 
-	// Rounding by one addition, as in posit_native.hpp: the number to add to a double, by its sign and exponent. The sum has the
-	// encoding in its lowest bits. NaN for infinities and NaN
-	template<unsigned nbits, unsigned es>
-	POSIT_AVX2_INLINE __m256d grid_of(__m256d s) noexcept {
-		// a gather waits for the old value of its register: this one is new, which gcc must not see through
-		__m256i all = _mm256_set1_epi64x(-1);
-		__asm__("" : "+x"(all));
-		const double* const addend = posit_native::rounding<nbits, es>.addend;      // no comma in what may be a macro's argument
-		return _mm256_mask_i64gather_pd(_mm256_setzero_pd(), addend, _mm256_srli_epi64(_mm256_castpd_si256(s), 52), _mm256_castsi256_pd(all), 8);
-	}
-	// the encodings in eight such sums to memory
+	// the encodings in the lowest bits of eight sums with addends to memory
 	template<unsigned nbits>
 	POSIT_AVX2_INLINE void store_low_bits(void* p, __m256d t0, __m256d t1) noexcept {
 		const __m256i t = _mm256_castps_si256(_mm256_shuffle_ps(_mm256_castpd_ps(t0), _mm256_castpd_ps(t1), 0x88));      // 0 1 4 5  2 3 6 7
@@ -532,7 +522,7 @@ namespace sw { namespace universal { namespace posit_batch {
 		if constexpr (std::is_same_v<Real, double>) {
 			for (std::size_t j = 0; j < n; j += 8) {
 				const __m256d s0 = _mm256_loadu_pd(s + j), s1 = _mm256_loadu_pd(s + j + 4);
-				store_low_bits<nbits>(to + j * (nbits / 8u), _mm256_add_pd(s0, grid_of<nbits, es>(s0)), _mm256_add_pd(s1, grid_of<nbits, es>(s1)));
+				store_low_bits<nbits>(to + j * (nbits / 8u), _mm256_add_pd(s0, addend_of<nbits, es>(s0)), _mm256_add_pd(s1, addend_of<nbits, es>(s1)));
 			}
 		}
 		else for (std::size_t j = 0; j < n; j += 8) eight<nbits, es, lanes_of<Real>>::from(s + j).store(to + j * (nbits / 8u));
@@ -576,10 +566,12 @@ namespace sw { namespace universal { namespace posit_batch {
 			// these cases, too: the exact sum is then no further below the power of two than half of the shorter step
 			const auto four = [&](const Real* sum, const Real* bound, unsigned& settled) POSIT_AVX2_STEP {
 				const __m256d v = _mm256_loadu_pd(sum), r = _mm256_mul_pd(_mm256_loadu_pd(bound), factor);
-				const __m256d grid = grid_of<nbits, es>(v), t = _mm256_add_pd(v, grid);
+				const __m256d grid = addend_of<nbits, es>(v), t = _mm256_add_pd(v, grid);
 				const __m256d off = _mm256_andnot_pd(sign, _mm256_sub_pd(v, _mm256_sub_pd(t, grid)));
-				const __m256d half = _mm256_mul_pd(_mm256_and_pd(grid, binade), _mm256_set1_pd(0x1p-53)), eighth = _mm256_mul_pd(half, _mm256_set1_pd(0.125));
-				settled = unsigned(_mm256_movemask_pd(_mm256_and_pd(_mm256_cmp_pd(_mm256_add_pd(off, r), half, _CMP_LT_OQ), _mm256_cmp_pd(r, eighth, _CMP_LT_OQ))));
+				const __m256d half = _mm256_mul_pd(_mm256_and_pd(grid, binade), _mm256_set1_pd(0x1p-53));
+				// eight bounds, as an eighth of half a step is no normal number for the sum 0, which costs more than a hundred cycles
+				const __m256d eight = _mm256_mul_pd(r, _mm256_set1_pd(8.0));
+				settled = unsigned(_mm256_movemask_pd(_mm256_and_pd(_mm256_cmp_pd(_mm256_add_pd(off, r), half, _CMP_LT_OQ), _mm256_cmp_pd(eight, half, _CMP_LT_OQ))));
 				return t;
 			};
 			for (std::size_t j = 0; j < n; j += 8) {

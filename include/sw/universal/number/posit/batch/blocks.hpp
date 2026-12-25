@@ -13,7 +13,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <universal/number/posit/posit_native.hpp>
 #include <universal/number/posit/batch/vector_codec.hpp>
 
 namespace sw { namespace universal { namespace posit_batch {
@@ -22,12 +21,6 @@ namespace sw { namespace universal { namespace posit_batch {
 
 	///////////////////////////////////////////////////////////////////
 	///   rounding
-
-	/// the addends for results of posit arithmetic: a sum, product, quotient or root is 0 or a normal number
-	template<unsigned nbits, unsigned es>
-	POSIT_AVX2_INLINE __m256 addend_of(__m256 s) noexcept { return look_up(addends<nbits, es, float, false>.addend, _mm256_srli_epi32(_mm256_castps_si256(s), 23)); }
-	template<unsigned nbits, unsigned es>
-	POSIT_AVX2_INLINE __m256d addend_of(__m256d s) noexcept { return look_up(addends<nbits, es, double, false>.addend, _mm256_srli_epi64(_mm256_castpd_si256(s), 52)); }
 
 	// Rounding to odd: s, whose exact value is s + rest, or its neighbor on the side of rest, whichever is odd.
 	// No posit and no tie between two posits is odd, so rounding that to a posit rounds the exact value. Here for s > 0;

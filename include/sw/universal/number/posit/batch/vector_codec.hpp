@@ -16,7 +16,7 @@
 #include <cstdint>
 #include <limits>
 #include <type_traits>
-#include <universal/number/posit/posit_word.hpp>
+#include <universal/number/posit/posit_native.hpp>
 
 // POSIT_BATCH_AVX2: 1 compiles the vector code. It needs the gcc and clang target attribute, and arithmetic
 // that keeps rounding errors and NaN: not -ffast-math
@@ -163,53 +163,12 @@ namespace sw { namespace universal { namespace posit_batch {
 	template<unsigned nbits, unsigned es>
 	inline constexpr bool float_lanes = nbits <= 16u && 2u * posit_word::max_scale<nbits, es> <= 126u;
 
-	/// What to add to a native number, by its sign and exponent, so that the lowest bits of the sum are its encoding,
-	/// rounded once. This is rounding_table of posit_native.hpp for floats, and for doubles of any size: where all
-	/// numbers of a binade have one encoding, the addend is a NaN that carries it, and the sum keeps it.
-	/// Zero and the numbers below the normal ones share an entry. It is for zero, or with tiny for those numbers
-	template<unsigned nbits, unsigned es, typename Real, bool tiny>
-	struct addend_table {
-		using word = posit_word::word;
-		static constexpr int mantissa = std::numeric_limits<Real>::digits - 1, bias = std::numeric_limits<Real>::max_exponent - 1;
-		static constexpr int binades  = 2 * (bias + 1);
-		using Bits = std::conditional_t<sizeof(Real) == 4u, std::uint32_t, std::uint64_t>;
-		alignas(64) Real addend[2 * binades];
-
-		constexpr addend_table() noexcept : addend{} {
-			constexpr int limit = int(posit_word::max_scale<nbits, es>);
-			constexpr word one  = word(1) << 62;
-			for (int exponent = 0; exponent < binades; ++exponent) {
-				const int e = exponent - bias;
-				word first = 0;            // the encoding that a sum with the mantissa 1.5 stands for
-				int  unit  = 1 - bias;     // the logarithm of the spacing
-				bool alone = false;        // one encoding for the whole binade
-				if (exponent == binades - 1) { alone = true; first = posit_word::nar<nbits>; }
-				else if (e >= limit) { alone = true; first = posit_word::maxpos<nbits>; }
-				else if (exponent == 0) { alone = tiny; first = tiny ? 1u : 0u; }
-				else if (e < -limit) { alone = true; first = 1u; }
-				else {
-					const word at = posit_word::encode<nbits, es>(e, posit_word::sword(one));
-					const int  k  = e >> es;
-					const int  f  = int(nbits) - 3 - int(es) - (k ^ (k >> 31));   // the fraction bits
-					if (f >= 0) { unit = e - f; first = at - (word(1) << f); }
-					else {
-						// posits are powers of two, further apart: either one encoding for the whole binade, or 2^e is
-						// halfway between two of them
-						const word above = posit_word::encode<nbits, es>(e, posit_word::sword(one + 1u));
-						const word below = posit_word::encode<nbits, es>(e - 1, posit_word::sword(one + (one - 1u)));
-						unit  = above != below ? e + 1 : e + 2;
-						first = below;
-					}
-				}
-				const Bits start = alone ? std::bit_cast<Bits>(std::numeric_limits<Real>::quiet_NaN())
-				                         : Bits((Bits(unit + mantissa + bias) << mantissa) + (Bits(1) << (mantissa - 1)));
-				addend[exponent]           = std::bit_cast<Real>(Bits(start + first));
-				addend[exponent + binades] = std::bit_cast<Real>(Bits(alone ? start + ((word(0) - first) & posit_word::mask<nbits>) : start - first));
-			}
-		}
-	};
-	template<unsigned nbits, unsigned es, typename Real, bool tiny>
-	inline constexpr addend_table<nbits, es, Real, tiny> addends{};
+	/// What to add to a native number, so that the lowest bits of the sum are its encoding, rounded once: see posit_native.hpp.
+	/// Without tiny for results of posit arithmetic, which are 0 or normal numbers
+	template<unsigned nbits, unsigned es, bool tiny = false>
+	POSIT_AVX2_INLINE __m256 addend_of(__m256 s) noexcept { return look_up(posit_native::rounding<nbits, es, float, tiny>.addend, _mm256_srli_epi32(_mm256_castps_si256(s), 23)); }
+	template<unsigned nbits, unsigned es, bool tiny = false>
+	POSIT_AVX2_INLINE __m256d addend_of(__m256d s) noexcept { return look_up(posit_native::rounding<nbits, es, double, tiny>.addend, _mm256_srli_epi64(_mm256_castpd_si256(s), 52)); }
 
 	// addend + x, where the addend of a NaN decides, as it holds the encoding of NaR. Of two NaN the processor returns the
 	// first, but compilers exchange operands, and clang's assembler does even that to save a byte. So a NaN is replaced by
@@ -220,12 +179,12 @@ namespace sw { namespace universal { namespace posit_batch {
 	// the sum of any native number and its addend, or 0 for 0
 	template<unsigned nbits, unsigned es>
 	POSIT_AVX2_INLINE __m256 encoding_of(__m256 f) noexcept {
-		const __m256 t = add_to_addend(look_up(addends<nbits, es, float, true>.addend, _mm256_srli_epi32(_mm256_castps_si256(f), 23)), f);
+		const __m256 t = add_to_addend(addend_of<nbits, es, true>(f), f);
 		return _mm256_andnot_ps(_mm256_cmp_ps(f, _mm256_setzero_ps(), _CMP_EQ_OQ), t);
 	}
 	template<unsigned nbits, unsigned es>
 	POSIT_AVX2_INLINE __m256d encoding_of(__m256d d) noexcept {
-		const __m256d t = add_to_addend(look_up(addends<nbits, es, double, true>.addend, _mm256_srli_epi64(_mm256_castpd_si256(d), 52)), d);
+		const __m256d t = add_to_addend(addend_of<nbits, es, true>(d), d);
 		return _mm256_andnot_pd(_mm256_cmp_pd(d, _mm256_setzero_pd(), _CMP_EQ_OQ), t);
 	}
 	// the lowest nbits of 32-bit lanes, sign-extended

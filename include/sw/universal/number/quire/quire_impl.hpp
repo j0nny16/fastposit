@@ -765,8 +765,8 @@ private:
 		constexpr int p    = Lim::digits;            // significand bits, the hidden one included
 		constexpr int emin = Lim::min_exponent - 1;  // the scale of the smallest normal
 		constexpr int emax = Lim::max_exponent - 1;  // the scale of the largest binade
-		std::uint64_t m;
-		bool sticky;
+		std::uint64_t m = 0;
+		bool sticky = false;
 		leading_bits(s, m, sticky);
 		// the value is m 2^(s - 63) plus the sticky tail; quantum q = 2^(max(s, emin) - (p - 1))
 		const int q = ((s > emin) ? s : emin) - (p - 1);

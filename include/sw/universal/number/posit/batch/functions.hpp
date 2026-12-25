@@ -140,88 +140,21 @@ namespace sw { namespace universal { namespace posit_batch {
 		template<unsigned nbits, unsigned es>
 		inline constexpr bool in_floats = nbits == 16u && es <= 2u;
 
-		// a mask of ones for a gather. The compiler must not see that it is one: see decode_ps
-		POSIT_AVX2_INLINE __m256i all_lanes() noexcept {
-			__m256i all = _mm256_set1_epi32(-1);
-			__asm__("" : "+x"(all));
-			return all;
-		}
-
-		/////////////////////////////////////////////////////////////////////////////////
-		// Values of posits. A magnitude is a run of ones or of zeros, and then the exponent bits and the fraction. With the
-		// run moved to the top, let y be the bits as an integer. Converted to a floating-point number, y or for a run of
-		// ones -y has the length of the run in its exponent, and what follows the run just below, where the number has its
-		// fraction. Both are linear in the bits of the number, so shifting them by es and adding a constant gives the value
-
-		// eight encodings of 16 bits in the upper halves of lanes, the lower halves 0, as floats. NaR is a NaN
-		template<unsigned es>
-		POSIT_AVX2_INLINE __m256 values(__m256i x) noexcept {
-			const __m256i y = _mm256_slli_epi32(_mm256_abs_epi32(x), 1);
-			__m256i run = _mm256_castps_si256(_mm256_cvtepi32_ps(_mm256_abs_epi32(y)));      // of 2^31, for 1, it is negative
-			if constexpr (es == 0u) run = _mm256_and_si256(run, _mm256_set1_epi32(0x7FFFFFFF));
-			run = _mm256_sign_epi32(_mm256_sub_epi32(run, _mm256_set1_epi32((127 + 31) << 23)), y);
-			const __m256i size    = _mm256_add_epi32(_mm256_slli_epi32(run, int(es)), _mm256_set1_epi32(127 << 23));
-			const __m256i top     = _mm256_set1_epi32(int(0x80000000u));
-			const __m256i nonzero = _mm256_andnot_si256(_mm256_cmpeq_epi32(y, _mm256_setzero_si256()), size);
-			const __m256i nar     = _mm256_cmpeq_epi32(x, top);
-			return _mm256_castsi256_ps(_mm256_or_si256(_mm256_or_si256(nonzero, _mm256_and_si256(x, top)), nar));
-		}
-		// four encodings of 32 bits as doubles
-		template<unsigned es>
-		POSIT_AVX2_INLINE __m256d values(__m128i x) noexcept {
-			constexpr word one = word(1023) << 52, whole = word(1023 + 31) << (52 + es);        // of 1, and of a run of length 0
-			const __m256i signed_run = _mm256_castpd_si256(_mm256_cvtepi32_pd(_mm_slli_epi32(_mm_abs_epi32(x), 1)));
-			const __m256i ones    = _mm256_cmpgt_epi64(_mm256_setzero_si256(), signed_run);
-			const __m256i special = _mm256_cmpeq_epi64(_mm256_setzero_si256(), signed_run);
-			__m256i run = _mm256_slli_epi64(signed_run, int(es));
-			if constexpr (es == 0u) run = _mm256_and_si256(run, _mm256_set1_epi64x(0x7FFFFFFFFFFFFFFF));
-			// run - whole + one, or for a run of ones whole - run + one
-			const __m256i constant = _mm256_add_epi64(_mm256_set1_epi64x(static_cast<long long>(one - whole)),
-				_mm256_and_si256(ones, _mm256_set1_epi64x(static_cast<long long>(2u * whole + 1u))));
-			const __m256i size = _mm256_add_epi64(_mm256_xor_si256(run, ones), constant);
-			// 0 and NaR have no run. Their encodings, extended to 64 bits, are a zero and a NaN
-			const __m256i wide = _mm256_cvtepi32_epi64(x);
-			const __m256i kept = _mm256_or_si256(special, _mm256_set1_epi64x(static_cast<long long>(word(1) << 63)));
-			return _mm256_castsi256_pd(_mm256_or_si256(_mm256_andnot_si256(special, size), _mm256_and_si256(wide, kept)));
-		}
-
 		/////////////////////////////////////////////////////////////////////////////////
 		// Rounding, and whether an error of the function value could change the result
 
-		// posit_native::rounding for floats: the number to add, by the 9 leading bits of a float
-		template<unsigned nbits, unsigned es>
-		struct float_rounding_table {
-			float addend[512];
-
-			constexpr float_rounding_table() noexcept : addend{} {
-				for (int i = 0; i < 512; ++i) {
-					const int exponent = i & 255;
-					addend[i] = std::bit_cast<float>(0x7FC00000u);
-					if (exponent == 255) continue;
-					// the exponent and the encoding that the double has. Zero is the only number with the exponent 0
-					const word wide = std::bit_cast<word>(posit_native::rounding<nbits, es>.addend[((i >> 8) << 11) + ((exponent == 0) ? 0 : exponent - 127 + 1023)]);
-					const int  binade = (exponent == 0) ? 0 : int(wide >> 52) - 1023 - 52 + 23;
-					const auto first  = std::int64_t(wide & ((word(1) << 52) - 1u)) - (std::int64_t(1) << 51);
-					if (binade > 127) continue;
-					addend[i] = std::bit_cast<float>(std::uint32_t(std::int64_t((binade + 127) << 23) + (1 << 22) + first));
-				}
-			}
-		};
-		template<unsigned nbits, unsigned es> inline constexpr float_rounding_table<nbits, es> float_rounding{};
-
-		// posit_functions::decided for eight floats: sums with the encodings in their lowest bits. The mask tells which hold
+		// posit_functions::decided for eight floats: sums with the encodings in their lowest bits. The mask tells which hold.
+		// None does beyond minpos and maxpos, where the addend is a NaN
 		template<unsigned nbits, unsigned es>
 		POSIT_AVX2_INLINE __m256 decided(__m256 y, float tolerance, __m256& sums) noexcept {
-			constexpr const float* table = float_rounding<nbits, es>.addend;        // a name without commas: clang's gathers are macros
-			const __m256 addend = _mm256_mask_i32gather_ps(_mm256_setzero_ps(), table, _mm256_srli_epi32(_mm256_castps_si256(y), 23), _mm256_castsi256_ps(all_lanes()), 4);
+			const __m256 addend = addend_of<nbits, es>(y);
 			sums = _mm256_fmadd_ps(y, _mm256_set1_ps(1.0f + tolerance), addend);
 			return _mm256_cmp_ps(sums, _mm256_fmadd_ps(y, _mm256_set1_ps(1.0f - tolerance), addend), _CMP_EQ_OQ);
 		}
 		// and for four doubles
 		template<unsigned nbits, unsigned es>
 		POSIT_AVX2_INLINE __m256d decided(__m256d y, double tolerance, __m256d& sums) noexcept {
-			constexpr const double* table = posit_native::rounding<nbits, es>.addend;
-			const __m256d addend = _mm256_mask_i64gather_pd(_mm256_setzero_pd(), table, _mm256_srli_epi64(_mm256_castpd_si256(y), 52), _mm256_castsi256_pd(all_lanes()), 8);
+			const __m256d addend = addend_of<nbits, es>(y);
 			sums = _mm256_fmadd_pd(y, _mm256_set1_pd(1.0 + tolerance), addend);
 			return _mm256_cmp_pd(sums, _mm256_fmadd_pd(y, _mm256_set1_pd(1.0 - tolerance), addend), _CMP_EQ_OQ);
 		}
@@ -256,20 +189,15 @@ namespace sw { namespace universal { namespace posit_batch {
 		template<unsigned nbits, unsigned es, typename bt>
 		POSIT_AVX2_INLINE void read(std::size_t groups, const posit<nbits, es, bt>* a, float* x) noexcept {
 			for (std::size_t g = 0; g < groups; ++g) {
-				const __m256i u = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + 16u * g));
-				_mm256_store_ps(x + 16u * g, values<es>(_mm256_slli_epi32(u, 16)));
-				_mm256_store_ps(x + 16u * g + 8u, values<es>(_mm256_and_si256(u, _mm256_set1_epi32(int(0xFFFF0000u)))));
+				const two_floats v = read_floats<es, reading::or_nan>(load_register(a + 16u * g));
+				_mm256_store_ps(x + 16u * g, v.even);
+				_mm256_store_ps(x + 16u * g + 8u, v.odd);
 			}
 		}
 		template<unsigned nbits, unsigned es, typename bt>
 		POSIT_AVX2_INLINE void read(std::size_t groups, const posit<nbits, es, bt>* a, double* x) noexcept {
 			for (std::size_t g = 0; g < groups; ++g) {
-				eight_doubles v;
-				if constexpr (nbits == 32u) {
-					const __m128i* p = reinterpret_cast<const __m128i*>(a + 8u * g);
-					v = { values<es>(_mm_loadu_si128(p)), values<es>(_mm_loadu_si128(p + 1)) };
-				}
-				else v = decode_pd<nbits, es>(load_encodings<nbits>(a + 8u * g));
+				const eight_doubles v = decode_pd<nbits, es>(load_encodings<nbits>(a + 8u * g));
 				_mm256_store_pd(x + 8u * g, v.lo);
 				_mm256_store_pd(x + 8u * g + 4u, v.hi);
 			}
