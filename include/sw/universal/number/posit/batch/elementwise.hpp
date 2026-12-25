@@ -370,38 +370,53 @@ namespace sw { namespace universal { namespace posit_batch {
 
 #if POSIT_BATCH_AVX2
 	namespace converting {
-		template<typename T> struct is_vector_posit : std::false_type {};
-		template<unsigned nbits, unsigned es, typename bt> struct is_vector_posit<posit<nbits, es, bt>> : std::bool_constant<vectorizable<nbits, es, bt>> {};
-		template<typename T> inline constexpr bool native = std::is_same_v<T, float> || std::is_same_v<T, double>;
-
-		// eight elements in doubles. Every value is a double
+		// Eight elements go from one type to the other as floats, or as doubles. Every value is a double
 		template<typename T>
 		struct element {
-			POSIT_AVX2_INLINE static eight_doubles load(const T* p) noexcept {
-				if constexpr (std::is_same_v<T, float>) return { _mm256_cvtps_pd(_mm_loadu_ps(p)), _mm256_cvtps_pd(_mm_loadu_ps(p + 4)) };
-				else return { _mm256_loadu_pd(p), _mm256_loadu_pd(p + 4) };
+			static constexpr bool vectors = false;
+		};
+		template<typename T> requires (std::is_same_v<T, float> || std::is_same_v<T, double>)
+		struct element<T> {
+			static constexpr bool vectors = true;
+			static constexpr bool float_values = std::is_same_v<T, float>, from_floats = std::is_same_v<T, float>;
+			template<bool floats>
+			POSIT_AVX2_INLINE static auto load(const T* p) noexcept {
+				if constexpr (floats) return _mm256_loadu_ps(p);
+				else if constexpr (float_values) return eight_doubles{ _mm256_cvtps_pd(_mm_loadu_ps(p)), _mm256_cvtps_pd(_mm_loadu_ps(p + 4)) };
+				else return eight_doubles{ _mm256_loadu_pd(p), _mm256_loadu_pd(p + 4) };
 			}
+			POSIT_AVX2_INLINE static void store(T* p, __m256 f) noexcept { _mm256_storeu_ps(p, f); }
 			POSIT_AVX2_INLINE static void store(T* p, const eight_doubles& d) noexcept {
-				if constexpr (std::is_same_v<T, float>) { _mm_storeu_ps(p, _mm256_cvtpd_ps(d.lo)); _mm_storeu_ps(p + 4, _mm256_cvtpd_ps(d.hi)); }
+				if constexpr (float_values) { _mm_storeu_ps(p, _mm256_cvtpd_ps(d.lo)); _mm_storeu_ps(p + 4, _mm256_cvtpd_ps(d.hi)); }
 				else { _mm256_storeu_pd(p, d.lo); _mm256_storeu_pd(p + 4, d.hi); }
 			}
 		};
 		template<unsigned nbits, unsigned es, typename bt>
 		struct element<posit<nbits, es, bt>> {
 			using Posit = posit<nbits, es, bt>;
-			POSIT_AVX2_INLINE static eight_doubles load(const Posit* p) noexcept { return decode_pd<nbits, es>(load_encodings<nbits>(p)); }
+			static constexpr bool vectors = vectorizable<nbits, es, bt>;
+			static constexpr bool float_values = fits_float<nbits, es>, from_floats = nbits <= 16u;
+			template<bool floats>
+			POSIT_AVX2_INLINE static auto load(const Posit* p) noexcept {
+				if constexpr (floats) return decode_ps<nbits, es>(load_encodings<nbits>(p));
+				else return decode_pd<nbits, es>(load_encodings<nbits>(p));
+			}
+			POSIT_AVX2_INLINE static void store(Posit* p, __m256 f) noexcept { store_encodings<nbits>(p, encode_ps<nbits, es>(f)); }
 			POSIT_AVX2_INLINE static void store(Posit* p, const eight_doubles& d) noexcept { store_encodings<nbits>(p, encode_pd<nbits, es>(d.lo, d.hi)); }
 		};
 		template<typename From, typename To>
 		POSIT_AVX2 inline void loop(std::size_t n, const From* a, To* r) noexcept {
-			std::size_t i = 0;
-			for (; i + 8u <= n; i += 8u) element<To>::store(r + i, element<From>::load(a + i));
-			if (i < n) {
+			constexpr bool floats = element<From>::float_values && element<To>::from_floats;
+			if (n < 8u) {
 				alignas(32) unsigned char from[8u * sizeof(From)] = {}, to[8u * sizeof(To)];
-				std::memcpy(from, static_cast<const void*>(a + i), (n - i) * sizeof(From));
-				element<To>::store(reinterpret_cast<To*>(to), element<From>::load(reinterpret_cast<const From*>(from)));
-				std::memcpy(static_cast<void*>(r + i), to, (n - i) * sizeof(To));
+				std::memcpy(from, static_cast<const void*>(a), n * sizeof(From));
+				element<To>::store(reinterpret_cast<To*>(to), element<From>::template load<floats>(reinterpret_cast<const From*>(from)));
+				std::memcpy(static_cast<void*>(r), to, n * sizeof(To));
+				return;
 			}
+			const auto last = element<From>::template load<floats>(a + n - 8u);       // overlaps the eight before
+			for (std::size_t i = 0; i + 8u < n; i += 8u) element<To>::store(r + i, element<From>::template load<floats>(a + i));
+			element<To>::store(r + n - 8u, last);
 		}
 	}
 #endif
@@ -410,9 +425,8 @@ namespace sw { namespace universal { namespace posit_batch {
 	template<typename From, typename To>
 	inline void convert(std::size_t n, const From* a, To* r) {
 #if POSIT_BATCH_AVX2
-		using namespace converting;
-		if constexpr ((is_vector_posit<From>::value && (is_vector_posit<To>::value || native<To>)) || (native<From> && is_vector_posit<To>::value)) {
-			if (n >= 4u && available()) { loop(n, a, r); return; }
+		if constexpr (converting::element<From>::vectors && converting::element<To>::vectors) {
+			if (n >= 4u && available()) { converting::loop(n, a, r); return; }
 		}
 #endif
 		for (std::size_t i = 0; i < n; ++i) r[i] = To(a[i]);

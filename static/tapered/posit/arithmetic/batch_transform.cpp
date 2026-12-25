@@ -112,6 +112,10 @@ namespace {
 		CHECK_FORMULA(fma(s, t, x));
 		CHECK_FORMULA(fmma(x, s, y, t));
 		CHECK_FORMULA(fmma(s, x, t, s));
+		// a quotient that is NaR stays one, whatever follows
+		CHECK_FORMULA(s / (x / y));
+		CHECK_FORMULA(min(x / y, z));
+		CHECK_FORMULA(max(z, x / y));
 		#undef CHECK_FORMULA
 		return nrOfFailedTests;
 	}

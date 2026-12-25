@@ -211,10 +211,11 @@ namespace sw { namespace universal { namespace posit_batch {
 	template<unsigned nbits, unsigned es, typename Real, bool tiny>
 	inline constexpr addend_table<nbits, es, Real, tiny> addends{};
 
-	// addend + x. Of two NaN, the processor returns the first operand: the addend, which holds NaR. The compiler may
-	// exchange operands, so it does not see this addition
-	POSIT_AVX2_INLINE __m256 add_to_addend(__m256 addend, __m256 x) noexcept { __asm__("vaddps {%1, %0, %0|%0, %0, %1}" : "+x"(addend) : "x"(x)); return addend; }
-	POSIT_AVX2_INLINE __m256d add_to_addend(__m256d addend, __m256d x) noexcept { __asm__("vaddpd {%1, %0, %0|%0, %0, %1}" : "+x"(addend) : "x"(x)); return addend; }
+	// addend + x, where the addend of a NaN decides, as it holds the encoding of NaR. Of two NaN the processor returns the
+	// first, but compilers exchange operands, and clang's assembler does even that to save a byte. So a NaN is replaced by
+	// infinity: a minimum returns the second operand if one of them is a NaN
+	POSIT_AVX2_INLINE __m256 add_to_addend(__m256 addend, __m256 x) noexcept { return _mm256_add_ps(addend, _mm256_min_ps(x, _mm256_set1_ps(std::numeric_limits<float>::infinity()))); }
+	POSIT_AVX2_INLINE __m256d add_to_addend(__m256d addend, __m256d x) noexcept { return _mm256_add_pd(addend, _mm256_min_pd(x, _mm256_set1_pd(std::numeric_limits<double>::infinity()))); }
 
 	// the sum of any native number and its addend, or 0 for 0
 	template<unsigned nbits, unsigned es>

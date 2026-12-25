@@ -31,8 +31,8 @@ namespace sw { namespace universal { namespace posit_batch {
 	///////////////////////////////////////////////////////////////////
 	///   rounding to the value of a posit
 
-	/// For two registers of native numbers the m of above, and as signs the lanes that have no such m. Zero passes, and
-	/// so may infinities and NaN
+	/// For two registers of native numbers the m of above, and as signs the lanes that have no such m. Zero passes. So may
+	/// infinities and NaN, as their own m: then the result is a NaN
 	template<unsigned nbits, unsigned es, typename L>
 	struct spacing {
 		using V = typename L::V;
@@ -102,8 +102,6 @@ namespace sw { namespace universal { namespace posit_batch {
 	POSIT_AVX2_INLINE __m256d smaller(__m256d a, __m256d b) noexcept { return _mm256_or_pd(_mm256_min_pd(a, b), _mm256_cmp_pd(a, a, _CMP_UNORD_Q)); }
 	POSIT_AVX2_INLINE __m256 larger(__m256 a, __m256 b) noexcept { return _mm256_or_ps(_mm256_max_ps(a, b), _mm256_cmp_ps(a, a, _CMP_UNORD_Q)); }
 	POSIT_AVX2_INLINE __m256d larger(__m256d a, __m256d b) noexcept { return _mm256_or_pd(_mm256_max_pd(a, b), _mm256_cmp_pd(a, a, _CMP_UNORD_Q)); }
-	POSIT_AVX2_INLINE __m256i any_nan(__m256 a, __m256 b) noexcept { return _mm256_castps_si256(_mm256_cmp_ps(a, b, _CMP_UNORD_Q)); }
-	POSIT_AVX2_INLINE __m256i any_nan(__m256d a, __m256d b) noexcept { return _mm256_castpd_si256(_mm256_cmp_pd(a, b, _CMP_UNORD_Q)); }
 
 	template<unsigned nbits, unsigned es, typename bt>
 	struct strip_of_values {
@@ -173,9 +171,7 @@ namespace sw { namespace universal { namespace posit_batch {
 				const auto s0 = Op::native(x.v[0]...), s1 = Op::native(x.v[1]...);
 				const auto by = spacing<nbits, es, L>::of(s0.s, s1.s);
 				two t = { { L::sub(Op::rounded(s0, by.m[0], x.v[0]...), by.m[0]), L::sub(Op::rounded(s1, by.m[1], x.v[1]...), by.m[1]) } };
-				__m256i outside = by.outside;
-				if constexpr (std::is_same_v<Op, div>) outside = _mm256_or_si256(outside, any_nan(s0.rest, s1.rest));    // where the divisor is 0
-				if (_mm256_movemask_epi8(outside) != 0) [[unlikely]] {
+				if (_mm256_movemask_epi8(by.outside) != 0) [[unlikely]] {
 					t.v[0] = Op::rounded(s0, Block::addend(s0.s), x.v[0]...);
 					t.v[1] = Op::rounded(s1, Block::addend(s1.s), x.v[1]...);
 					read_sums<nbits, es, L>(t.v);
