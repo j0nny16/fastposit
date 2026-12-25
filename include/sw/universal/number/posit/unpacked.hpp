@@ -78,16 +78,15 @@ namespace posit_unpacked {
 		return posit_native::value<nbits, es>(posit_native::encode<nbits, es>(s));
 	}
 
-	// an operation in integers, for the rare results that a double leaves open
+	// the rare results that a double leaves open
 	template<posit_native::operation op, unsigned nbits, unsigned es>
-	POSIT_UNPACKED_COLD double in_words(double x, double y) noexcept {
+	POSIT_UNPACKED_COLD double nearest_result(double x, double y) noexcept {
 		if (x != x || y != y) return std::bit_cast<double>(posit_native::quiet_nan);
-		const posit_word::word a = posit_native::encode<nbits, es>(x), b = posit_native::encode<nbits, es>(y);
-		posit_word::word c;
-		if constexpr (op == posit_native::operation::mul) c = posit_word::mul<nbits, es>(a, b);
-		else if constexpr (op == posit_native::operation::div) c = (b == 0u) ? posit_word::nar<nbits> : (a == 0u) ? 0u : posit_word::div<nbits, es>(a, b);
-		else c = posit_word::add<nbits, es>(a, b);
-		return posit_native::value<nbits, es>(code(c));
+		return posit_native::value<nbits, es>(posit_native::complete<op, nbits, es>(posit_native::encode<nbits, es>(x), posit_native::encode<nbits, es>(y)));
+	}
+	template<unsigned nbits, unsigned es>
+	POSIT_UNPACKED_COLD double nearest_root(double x) noexcept {
+		return posit_native::value<nbits, es>(posit_native::complete_sqrt<nbits, es>(posit_native::encode<nbits, es>(x)));
 	}
 	template<unsigned nbits, unsigned es>
 	POSIT_UNPACKED_COLD double fma_in_words(double x, double y, double z) noexcept {
@@ -121,11 +120,9 @@ namespace posit_unpacked {
 		POSIT_NATIVE_INLINE static double addend_of(double s) noexcept { return posit_native::addend_of(nearest<nbits, es>.addend, s); }
 
 		POSIT_NATIVE_INLINE static storage add(storage x, storage y) noexcept {
+			static_assert(narrow || posit_native::sums_round_once<nbits, es>());
 			const double s = x + y, m = addend_of(s), r = (s + m) - m;
-			if constexpr (narrow) {
-				if (r != r) [[unlikely]] return nearest_power<nbits, es>(s);
-			}
-			else if (!(std::fabs((s - r) + posit_native::sum_error(x, y, s)) <= posit_native::half_step(m))) [[unlikely]] return in_words<posit_native::operation::add, nbits, es>(x, y);
+			if (r != r) [[unlikely]] return nearest_power<nbits, es>(s);
 			return r;
 		}
 		POSIT_NATIVE_INLINE static storage sub(storage x, storage y) noexcept { return add(x, -y); }
@@ -137,14 +134,14 @@ namespace posit_unpacked {
 				if (r != r) [[unlikely]] return nearest_power<nbits, es>(s);
 				return r;
 			}
-			else {
-#if defined(__FMA__) || defined(__ARM_FEATURE_FMA)
+			else if constexpr (posit_native::fused_multiply_add) {
 				const double r = std::fma(x, y, m) - m;
-				if (r != r) [[unlikely]] return in_words<posit_native::operation::mul, nbits, es>(x, y);
-#else
+				if (r != r) [[unlikely]] return nearest_result<posit_native::operation::mul, nbits, es>(x, y);
+				return r;
+			}
+			else {
 				const double r = (s + m) - m;
-				if (!(std::fabs(s - r) < posit_native::half_step(m))) [[unlikely]] return in_words<posit_native::operation::mul, nbits, es>(x, y);
-#endif
+				if (!(std::fabs(s - r) < posit_native::half_step(m))) [[unlikely]] return nearest_result<posit_native::operation::mul, nbits, es>(x, y);
 				return r;
 			}
 		}
@@ -154,7 +151,7 @@ namespace posit_unpacked {
 			if constexpr (narrow) {
 				if (r != r) [[unlikely]] return nearest_power<nbits, es>(s);
 			}
-			else if (!(std::fabs(s - r) < posit_native::half_step(m))) [[unlikely]] return in_words<posit_native::operation::div, nbits, es>(x, y);
+			else if (!(std::fabs(s - r) < posit_native::half_step(m))) [[unlikely]] return nearest_result<posit_native::operation::div, nbits, es>(x, y);
 			return r;
 		}
 
@@ -163,7 +160,7 @@ namespace posit_unpacked {
 			if constexpr (narrow) {
 				if (r != r) [[unlikely]] return nearest_power<nbits, es>(s);
 			}
-			else if (!(std::fabs(s - r) < posit_native::half_step(m))) [[unlikely]] return from(universal::sqrt(to(x)));
+			else if (!(std::fabs(s - r) < posit_native::half_step(m))) [[unlikely]] return nearest_root<nbits, es>(x);
 			return r;
 		}
 
