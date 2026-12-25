@@ -60,6 +60,8 @@ namespace {
 		check("a * b", x * y, a * b);
 		check("a / b", x / y, a / b);
 		check("fma(a, b, c)", fma(x, y, z), fma(a, b, c));
+		check("a * b + c * a", fmma(x, y, z, x), fmma(a, b, c, a));
+		check("a * b - c * c", fmma(x, y, z, z, false), fmma(a, b, c, c, false));
 		check("sqrt(a)", sqrt(x), sqrt(a));
 		check("-a", -x, -a);
 		check("abs(a)", abs(x), abs(a));
