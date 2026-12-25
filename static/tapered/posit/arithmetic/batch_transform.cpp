@@ -185,7 +185,9 @@ namespace {
 		constexpr std::uint64_t one = std::uint64_t(1) << digits, half = one / 2;
 		std::mt19937_64 generator(2);
 		const auto below = [&](std::uint64_t limit) { return std::uint64_t(generator() % limit); };
-		const auto number = [&](std::uint64_t integer, int scale) { return Posit(std::ldexp(below(2) ? double(integer) : -double(integer), scale)); };
+		const auto odd = [&]() { return (half + below(half)) | 1u; };                     // with all digits
+		const auto little = [&]() { return 2 * below(8) - 7; };                          // -7, -5, ... 7
+		const auto number = [](std::uint64_t integer, int scale) { return Posit(std::ldexp(double(integer), scale)); };
 		const auto inverse = [](std::uint64_t odd) {                                     // modulo 2^64
 			std::uint64_t x = odd;
 			for (int i = 0; i < 5; ++i) x *= 2 - odd * x;
@@ -193,13 +195,15 @@ namespace {
 		};
 
 		std::vector<Posit> a(n), b(n), c(n), d(n, Posit(1)), r(n), reference(n);
+		// One kind after the other: a doubtful element would take its neighbors along on the careful way, and hide their errors
+		const std::size_t kinds = Posit::nbits > 8 ? 5 : 4;
 		for (std::size_t i = 0; i < n; ++i) {
-			std::uint64_t x, y, rest;
-			switch (i % 4) {
+			std::uint64_t x, y, z, w, rest;
+			switch (i * kinds / n) {
 			case 0:       // a / b = t / 2^(digits+1) and a tiny rest, for an odd t with one digit more than a posit
 				do {
 					const std::uint64_t t = (one + below(one)) | 1u;
-					rest = 2 * below(8) - 7;                                             // -7, -5, ... 7
+					rest = little();
 					y = rest * inverse(t) % (2 * one);
 					x = (t * y - rest) / (2 * one);
 				} while (y < half || y >= one);
@@ -207,20 +211,31 @@ namespace {
 				break;
 			case 1:       // a b ends in half a unit of a posit and a tiny rest, and c is a number of units
 				do {
-					x = (half + below(half)) | 1u;
-					rest = 2 * below(8) - 7;
-					y = (half + rest) * inverse(x) % one;
+					x = odd();
+					y = (half + little()) * inverse(x) % one;
 				} while (x * y < half * one);
 				a[i] = number(x, -digits); b[i] = number(y, -digits); c[i] = number(below(half / 2), -digits);
 				break;
 			case 2:       // a b is a tie, and c is tiny
 				a[i] = number((half + below(half / 4)) | 1u, 1 - digits); b[i] = Posit(1.5);
-				c[i] = number(half + below(half), -2 * digits - int(below(2 * digits)));
+				c[i] = number(odd(), -2 * digits - int(below(2 * digits)));
 				break;
-			default:      // a b is half a unit of c, and a little more
-				a[i] = number(1, -digits); b[i] = number(half + below(8), 1 - digits); c[i] = number(half + below(half), 1 - digits);
+			case 3:       // a b is half a unit of c, and a little more
+				a[i] = number(1, -digits); b[i] = number(half + below(8), 1 - digits); c[i] = number(odd(), 1 - digits);
+				break;
+			default: {    // a b and c d have twice the digits of a posit. They cancel, and what is left, about 2^e, is next to a tie
+				const int e = -4 - int(below(6)), k = e >> Posit::es;
+				const std::uint64_t unit = one >> (k - e);                               // of posits of that size, where 1 is the last digit of a b
+				do {
+					x = odd(); y = odd(); z = odd();
+					w = (x * y - unit * below(one / unit) - unit / 2 - little()) * inverse(z) % one;
+				} while (w < half || (x * y - z * w) >> (2 * digits + e) != 1u);
+				a[i] = number(x, -digits); b[i] = number(y, -digits); c[i] = -number(z, -digits); d[i] = number(w, -digits);
 				break;
 			}
+			}
+			if (below(2)) { a[i] = -a[i]; c[i] = -c[i]; }
+			if (below(2)) { b[i] = -b[i]; d[i] = -d[i]; }
 		}
 
 		int nrOfFailedTests = 0;
@@ -240,7 +255,7 @@ namespace {
 			[&] { posit_batch::fmma(n, a.data(), s, c.data(), t, r.data()); });
 		check("fmma(z, t, x, s)", [=](const auto& x, const auto&, const auto& z, const auto&) { return fmma(z, t, x, s); },
 			[&] { posit_batch::fmma(n, c.data(), t, a.data(), s, r.data()); });
-		// the second product is rounded before it is added: here that is the one with all digits
+		check("fmma(x, y, z, w)", [](const auto& x, const auto& y, const auto& z, const auto& w) { return fmma(x, y, z, w); }, [] {});
 		check("fmma(z, w, x, y)", [](const auto& x, const auto& y, const auto& z, const auto& w) { return fmma(z, w, x, y); }, [] {});
 		return nrOfFailedTests;
 	}
