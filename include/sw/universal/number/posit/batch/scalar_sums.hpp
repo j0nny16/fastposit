@@ -12,12 +12,12 @@
 //   1. s, the sum in doubles. Every addition is off by at most u times its own result, u the unit roundoff, so the sum of
 //      the magnitudes of all partial sums, times u, is a bound for the error. When all numbers that close to s round
 //      to the same posit, that is the result.
-//   2. Where a product of two posits is a double, for nbits <= 16 mostly, a sum with the errors of all its additions
-//      is exact with few exceptions, and rounds a tie as a tie.
+//   2. A sum with the errors of all its operations is exact with few exceptions, and rounds a tie as a tie.
 //   3. The rest is for the caller's quire.
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include <universal/number/posit/posit_native.hpp>
 
 namespace sw { namespace universal { namespace posit_sums {
@@ -26,13 +26,6 @@ namespace sw { namespace universal { namespace posit_sums {
 
 	template<unsigned nbits, unsigned es>
 	inline constexpr bool supported = posit_native::supported<nbits, es>;
-
-	// how many products of any two posits a double sums without rounding: they are multiples of minpos^2, and at most maxpos^2
-	template<unsigned nbits, unsigned es>
-	constexpr std::size_t exact_terms() noexcept {
-		constexpr int bits = 53 - 4 * int(posit_word::max_scale<nbits, es>);
-		return bits < 0 ? 0u : std::size_t(1) << (bits < 31 ? bits : 31);
-	}
 
 	/////////////////////////////////////////////////////////////////////////////////
 	// terms
@@ -52,6 +45,17 @@ namespace sw { namespace universal { namespace posit_sums {
 		static constexpr double read(std::size_t) noexcept { return 1.0; }
 		static constexpr double value(std::size_t) noexcept { return 1.0; }
 	};
+
+	// how many terms of any size a double sums without rounding: they are multiples of minpos^2, and at most maxpos^2,
+	// or of minpos and maxpos when B is ones
+	template<unsigned nbits, unsigned es, typename B>
+	constexpr std::size_t exact_terms() noexcept {
+		constexpr int bits = 53 - (std::is_same_v<B, ones> ? 2 : 4) * int(posit_word::max_scale<nbits, es>);
+		return bits < 0 ? 0u : std::size_t(1) << (bits < 31 ? bits : 31);
+	}
+	// whether every product is a double
+	template<unsigned nbits, unsigned es, typename B>
+	inline constexpr bool exact_products = posit_native::narrow<nbits, es> || std::is_same_v<B, ones>;
 
 	/////////////////////////////////////////////////////////////////////////////////
 	// a sum with the errors of its additions
@@ -88,6 +92,19 @@ namespace sw { namespace universal { namespace posit_sums {
 	/////////////////////////////////////////////////////////////////////////////////
 	// the sum
 
+	/// Whether all numbers off from a native sum s by at most the unit roundoff times m round to one posit, and its encoding.
+	/// False for a NaN
+	template<unsigned nbits, unsigned es>
+	POSIT_NATIVE_INLINE bool settled(double s, double m, code& result) noexcept {
+		using namespace posit_native;
+		const double e = m * (0x1p-53 * 1.0001);                            // the factor is for the roundings in m
+		const double addend = addend_of(rounding<nbits, es>.addend, s), t = s + addend, half = half_step(addend);
+		result = encoding_in<nbits>(t);
+		// The next number halfway between two posits is half a step less |s - (t - addend)| away from s where posits are evenly
+		// spaced. Below a power of two steps may be shorter, by a factor of up to 8: there the second condition is enough
+		return (std::fabs(s - (t - addend)) + e < half && e < 0.125 * half) || (e == 0.0 && t == t);
+	}
+
 	// a native sum, and the magnitudes of all its partial sums that may be rounded, as far as they are needed
 	template<unsigned nbits, unsigned es, bool exact>
 	struct native_sum {
@@ -95,12 +112,12 @@ namespace sw { namespace universal { namespace posit_sums {
 
 		template<typename A, typename B>
 		POSIT_NATIVE_INLINE native_sum(const A& a, const B& b, std::size_t i) noexcept : s(a.read(i) * b.read(i)), m(0.0) {
-			if constexpr (!posit_native::narrow<nbits, es>) m = std::fabs(s);
+			if constexpr (!exact_products<nbits, es, B>) m = std::fabs(s);
 		}
 		template<typename A, typename B>
 		POSIT_NATIVE_INLINE void add(const A& a, const B& b, std::size_t i) noexcept {
 			const double x = a.read(i), y = b.read(i);
-			if constexpr (posit_native::narrow<nbits, es>) s += x * y;     // fused or not: the product is a double
+			if constexpr (exact_products<nbits, es, B>) s += x * y;        // fused or not: the product is a double
 			else if constexpr (posit_native::fused_multiply_add) s = std::fma(x, y, s);
 			else { const double p = x * y; s += p; m += std::fabs(p); }
 			if constexpr (!exact) m += std::fabs(s);
@@ -128,7 +145,7 @@ namespace sw { namespace universal { namespace posit_sums {
 		return sum;
 	}
 
-	// The same for any operands. As in a quire, 0 times NaR is 0
+	/// The same for any operands, with the errors of all operations. As in a quire, 0 times NaR is 0
 	template<unsigned nbits, unsigned es, typename A, typename B>
 	POSIT_NATIVE_COLD bool sum_carefully(std::size_t n, const A& a, const B& b, code& result) noexcept {
 		expansion sum{ 0.0, 0.0, 0.0 };
@@ -136,30 +153,29 @@ namespace sw { namespace universal { namespace posit_sums {
 			const double x = a.value(i), y = b.value(i);
 			if (x == 0.0 || y == 0.0) continue;
 			if (x != x || y != y) { result = posit_native::nar<nbits>; return true; }
-			if constexpr (posit_native::narrow<nbits, es>) add(sum, x * y);
+			if constexpr (exact_products<nbits, es, B>) add(sum, x * y);
+			else {
+				const volatile double product = x * y;                       // or the compiler fuses it with the addition
+				const double p = product;
+				add(sum, p);
+				add(sum, std::fma(x, y, -p));                                // a double: a product is a multiple of minpos^2
+			}
 		}
-		if constexpr (posit_native::narrow<nbits, es>) return settle<nbits, es>(sum, result);
-		else return false;
+		return settle<nbits, es>(sum, result);
 	}
 
 	/// result = the sum of a(i) b(i) over i < n, rounded once. False when only a quire can tell
 	template<unsigned nbits, unsigned es, typename A, typename B>
 	POSIT_NATIVE_INLINE bool sum_of_products(std::size_t n, const A& a, const B& b, code& result) noexcept {
-		using namespace posit_native;
 		if (n == 0u) { result = 0u; return true; }
-		if (n <= exact_terms<nbits, es>()) {
-			const double t = rounded<nbits, es>(sum_natively<nbits, es, true>(n, a, b).s);
-			result = encoding_in<nbits>(t);
+		if (n <= exact_terms<nbits, es, B>()) {
+			const double t = posit_native::rounded<nbits, es>(sum_natively<nbits, es, true>(n, a, b).s);
+			result = posit_native::encoding_in<nbits>(t);
 			if (t == t) [[likely]] return true;
 		}
-		else if constexpr (exact_terms<nbits, es>() < (std::size_t(1) << 31)) {
+		else if constexpr (exact_terms<nbits, es, B>() < (std::size_t(1) << 31)) {
 			const native_sum<nbits, es, false> sum = sum_natively<nbits, es, false>(n, a, b);
-			const double e = sum.m * (0x1p-53 * 1.0001);                    // the factor is for the roundings in m
-			const double addend = addend_of(rounding<nbits, es>.addend, sum.s), t = sum.s + addend, half = half_step(addend);
-			result = encoding_in<nbits>(t);
-			// The next number halfway between two posits is half a step less |s - (t - addend)| away from s where posits are evenly
-			// spaced. Below a power of two steps may be shorter, by a factor of up to 8: there the second condition is enough
-			if ((std::fabs(sum.s - (t - addend)) + e < half && e < 0.125 * half) || (e == 0.0 && t == t)) [[likely]] return true;
+			if (settled<nbits, es>(sum.s, sum.m, result)) [[likely]] return true;
 		}
 		return sum_carefully<nbits, es>(n, a, b, result);
 	}

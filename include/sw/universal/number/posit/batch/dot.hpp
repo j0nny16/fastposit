@@ -1,5 +1,5 @@
 #pragma once
-// dot.hpp: one fused dot product or sum of posit arrays, vectorized
+// dot.hpp: one fused dot product or sum of posit arrays
 //
 // Copyright (C) 2017 Stillwater Supercomputing, Inc.
 // SPDX-License-Identifier: MIT
@@ -7,11 +7,15 @@
 // This file is part of the universal numbers project, which is released under an MIT Open Source license.
 //
 // The stages of products.hpp for a single sum, decoded on the fly: a native sum with an error bound
-// decides nearly always, a compensated one the rest, and the caller's quire what is left.
+// decides nearly always, a compensated one the rest, and the caller's quire what is left. Few terms, and those
+// that are no neighbors, go through the scalar code of scalar_sums.hpp, which does the same.
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
+#include <limits>
 #include <universal/number/posit/batch/products.hpp>
+#include <universal/number/posit/batch/scalar_sums.hpp>
 
 namespace sw { namespace universal { namespace posit_batch {
 
@@ -57,92 +61,104 @@ namespace sw { namespace universal { namespace posit_batch {
 		Sum sum_;
 	};
 
-	// stage 1 of a sum of n terms: s, and m the sum of their magnitudes, in lanes
-	template<unsigned nbits, unsigned es, typename bt>
-	POSIT_AVX2_INLINE bool settle_native(std::size_t n, __m256d sum, __m256d magnitude, posit<nbits, es, bt>& result) noexcept {
+	/// The native sum of a[i] b[i] over i < n, n >= 8, or of a[i] without products, for neighbors in memory. False when its error
+	/// bound leaves two posits, or for a NaR. Without errors only if the caller knows that no sum is rounded
+	template<bool products, bool errors, unsigned nbits, unsigned es, typename bt>
+	POSIT_AVX2 inline bool sum_neighbors(std::size_t n, const posit<nbits, es, bt>* a, const posit<nbits, es, bt>* b, posit_sums::code& result) noexcept {
+		static_assert(vectorizable<nbits, es, bt>, "sum_neighbors: this posit configuration has no vector code");
 		using Posit = posit<nbits, es, bt>;
-		alignas(32) double s[4], m[4];
-		_mm256_store_pd(s, sum);
-		_mm256_store_pd(m, magnitude);
-		const double total = (s[0] + s[1]) + (s[2] + s[3]);
-		// at most n + 4 roundings on the way of any term; the factor covers those of the bound itself
-		const double bound = (double(n) + 8.0) * double_lanes::unit * 1.00001 * ((m[0] + m[1]) + (m[2] + m[3]));
-		if (!(bound < 1.0e290)) return false;
-		result = Posit(total - bound);
-		return result == Posit(total + bound);
-	}
-
-	/// result = the sum of a[i inca] b[i incb] over i < n, rounded once. False when only a quire can tell:
-	/// a NaR among the operands, or a sum closer to a tie than two doubles resolve
-	template<unsigned nbits, unsigned es, typename bt>
-	POSIT_AVX2 inline bool dot(std::size_t n, const posit<nbits, es, bt>* a, std::size_t inca, const posit<nbits, es, bt>* b, std::size_t incb, posit<nbits, es, bt>& result) noexcept {
-		static_assert(vectorizable<nbits, es, bt>, "dot: this posit configuration has no vector code");
 		const __m256d sign = _mm256_set1_pd(-0.0);
+		// an addition is off by at most the unit roundoff times its result: m0 and m1 add up the magnitudes of the results
 		__m256d s0 = _mm256_setzero_pd(), s1 = s0, m0 = s0, m1 = s0;
-		for (std::size_t i = 0; i < n; i += 8u) {
-			const eight_doubles x = load_strided(a, inca, i, n - i), y = load_strided(b, incb, i, n - i);
-			s0 = _mm256_fmadd_pd(x.lo, y.lo, s0);
-			s1 = _mm256_fmadd_pd(x.hi, y.hi, s1);
-			m0 = _mm256_fmadd_pd(_mm256_andnot_pd(sign, x.lo), _mm256_andnot_pd(sign, y.lo), m0);
-			m1 = _mm256_fmadd_pd(_mm256_andnot_pd(sign, x.hi), _mm256_andnot_pd(sign, y.hi), m1);
-		}
-		if (settle_native(n, _mm256_add_pd(s0, s1), _mm256_add_pd(m0, m1), result)) return true;
-		exact_sum<nbits, es, bt> careful;
-		careful.add(n, a, inca, b, incb);
-		return careful.round(result);
-	}
-
-	/// result = the sum of a[i inca] over i < n, rounded once. False when only a quire can tell
-	template<unsigned nbits, unsigned es, typename bt>
-	POSIT_AVX2 inline bool sum(std::size_t n, const posit<nbits, es, bt>* a, std::size_t inca, posit<nbits, es, bt>& result) noexcept {
-		static_assert(vectorizable<nbits, es, bt>, "sum: this posit configuration has no vector code");
-		if (inca == 1u && n >= 32u) {
-			// most sums of 8 and 16 bits are exact, and to prove it takes a fraction of the time of the sum
-			const extent range = extent_of(a, n);
-			if (exact<double>(range.largest * double(n), range.unit)) {
-				__m256d s[4] = { _mm256_setzero_pd(), _mm256_setzero_pd(), _mm256_setzero_pd(), _mm256_setzero_pd() };
-				std::size_t i = 0;
-				for (; i + 16u <= n; i += 16u) {
-					const eight_doubles x = decode_pd<nbits, es>(load_encodings<nbits>(a + i)), y = decode_pd<nbits, es>(load_encodings<nbits>(a + i + 8u));
-					s[0] = _mm256_add_pd(x.lo, s[0]); s[1] = _mm256_add_pd(x.hi, s[1]);
-					s[2] = _mm256_add_pd(y.lo, s[2]); s[3] = _mm256_add_pd(y.hi, s[3]);
-				}
-				for (; i < n; i += 8u) {
-					const eight_doubles x = load_strided(a, 1u, i, n - i);
-					s[0] = _mm256_add_pd(x.lo, s[0]); s[1] = _mm256_add_pd(x.hi, s[1]);
-				}
-				alignas(32) double t[4];
-				_mm256_store_pd(t, _mm256_add_pd(_mm256_add_pd(s[0], s[1]), _mm256_add_pd(s[2], s[3])));
-				result = posit<nbits, es, bt>((t[0] + t[1]) + (t[2] + t[3]));
-				return true;
+		const auto load = [](const Posit* p) POSIT_AVX2_STEP { return decode_pd<nbits, es>(load_encodings<nbits>(p)); };
+		const auto add = [&](const eight_doubles& x, const Posit* y) POSIT_AVX2_STEP {
+			if constexpr (products) {
+				const eight_doubles v = load(y);
+				s0 = _mm256_fmadd_pd(x.lo, v.lo, s0); s1 = _mm256_fmadd_pd(x.hi, v.hi, s1);
 			}
+			else { s0 = _mm256_add_pd(x.lo, s0); s1 = _mm256_add_pd(x.hi, s1); }
+			if constexpr (errors) { m0 = _mm256_add_pd(m0, _mm256_andnot_pd(sign, s0)); m1 = _mm256_add_pd(m1, _mm256_andnot_pd(sign, s1)); }
+		};
+		std::size_t i = 0;
+		for (; i + 8u <= n; i += 8u) add(load(a + i), b + i);
+		if (i < n) {
+			// the last eight, with zeros for those that are added already
+			alignas(64) static constexpr std::int64_t last[16] = { 0, 0, 0, 0, 0, 0, 0, 0, -1, -1, -1, -1, -1, -1, -1, -1 };
+			const eight_doubles x = load(a + n - 8u);
+			const __m256d lo = _mm256_loadu_pd(reinterpret_cast<const double*>(last + (n - i))), hi = _mm256_loadu_pd(reinterpret_cast<const double*>(last + (n - i) + 4));
+			add({ _mm256_and_pd(x.lo, lo), _mm256_and_pd(x.hi, hi) }, b + n - 8u);
 		}
-		const __m256d sign = _mm256_set1_pd(-0.0);
-		__m256d s0 = _mm256_setzero_pd(), s1 = s0, m0 = s0, m1 = s0;
-		for (std::size_t i = 0; i < n; i += 8u) {
-			const eight_doubles x = load_strided(a, inca, i, n - i);
-			s0 = _mm256_add_pd(x.lo, s0);
-			s1 = _mm256_add_pd(x.hi, s1);
-			m0 = _mm256_add_pd(_mm256_andnot_pd(sign, x.lo), m0);
-			m1 = _mm256_add_pd(_mm256_andnot_pd(sign, x.hi), m1);
-		}
-		if (settle_native(n, _mm256_add_pd(s0, s1), _mm256_add_pd(m0, m1), result)) return true;
-		exact_sum<nbits, es, bt> careful;
-		careful.add(n, a, inca, nullptr, 0u);
-		return careful.round(result);
+		const __m256d four = _mm256_add_pd(s0, s1);
+		const __m128d two = _mm_add_pd(_mm256_castpd256_pd128(four), _mm256_extractf128_pd(four, 1));
+		alignas(32) double s[2], m[4];
+		_mm_store_pd(s, two);
+		const double total = s[0] + s[1];
+		if constexpr (!errors) return posit_sums::settled<nbits, es>(total, 0.0, result);
+		_mm256_store_pd(m, _mm256_add_pd(_mm256_add_pd(m0, m1), _mm256_andnot_pd(sign, four)));
+		return posit_sums::settled<nbits, es>(total, (m[0] + m[1]) + (m[2] + m[3]) + std::fabs(s[0]) + std::fabs(s[1]) + std::fabs(total), result);
 	}
 
 #endif // POSIT_BATCH_AVX2
 
+	/// Vector code for sums of so many terms that are neighbors in memory. The scalar code of scalar_sums.hpp has less to prepare, and
+	/// reads posits of 8 bits from a small table as fast as they are gathered from it
+	template<unsigned nbits, unsigned es> inline constexpr std::size_t vector_products = nbits == 8u ? std::numeric_limits<std::size_t>::max() : 16u;
+	template<unsigned nbits, unsigned es> inline constexpr std::size_t vector_sums = nbits == 8u && es <= 1u ? std::numeric_limits<std::size_t>::max() : 32u;
+
+	/// result = the sum of a[i inca] b[i incb] over i < n, rounded once. False when only a quire can tell: a sum closer to a tie
+	/// than two doubles resolve
+	template<unsigned nbits, unsigned es, typename bt>
+	inline bool dot(std::size_t n, const posit<nbits, es, bt>* a, std::size_t inca, const posit<nbits, es, bt>* b, std::size_t incb, posit<nbits, es, bt>& result) noexcept {
+		static_assert(posit_sums::supported<nbits, es>, "dot: this posit configuration has no arithmetic with doubles");
+		const auto x = posit_sums::line_of<nbits, es>([=](std::size_t i) { return a[i * inca].code(); });
+		const auto y = posit_sums::line_of<nbits, es>([=](std::size_t i) { return b[i * incb].code(); });
+		posit_sums::code e = 0;
+		bool done = false;
+#if POSIT_BATCH_AVX2
+		if constexpr (vectorizable<nbits, es, bt>) {
+			if (n >= vector_products<nbits, es> && inca == 1u && incb == 1u && available()) {
+				done = sum_neighbors<true, true>(n, a, b, e) || posit_sums::sum_carefully<nbits, es>(n, x, y, e);
+				result.setbits(e);
+				return done;
+			}
+		}
+#endif
+		done = posit_sums::sum_of_products<nbits, es>(n, x, y, e);
+		result.setbits(e);
+		return done;
+	}
+
+	/// result = the sum of a[i inca] over i < n, rounded once. False when only a quire can tell
+	template<unsigned nbits, unsigned es, typename bt>
+	inline bool sum(std::size_t n, const posit<nbits, es, bt>* a, std::size_t inca, posit<nbits, es, bt>& result) noexcept {
+		static_assert(posit_sums::supported<nbits, es>, "sum: this posit configuration has no arithmetic with doubles");
+		const auto x = posit_sums::line_of<nbits, es>([=](std::size_t i) { return a[i * inca].code(); });
+		posit_sums::code e = 0;
+		bool done = false;
+#if POSIT_BATCH_AVX2
+		if constexpr (vectorizable<nbits, es, bt>) {
+			if (n >= vector_sums<nbits, es> && inca == 1u && available()) {
+				// most sums of 8 and 16 bits are exact, and to prove it takes a fraction of the time of the sum
+				const extent range = extent_of(a, n);
+				done = (exact<double>(range.largest * double(n), range.unit) ? sum_neighbors<false, false>(n, a, a, e) : sum_neighbors<false, true>(n, a, a, e))
+				    || posit_sums::sum_carefully<nbits, es>(n, x, posit_sums::ones{}, e);
+				result.setbits(e);
+				return done;
+			}
+		}
+#endif
+		done = posit_sums::sum_of_products<nbits, es>(n, x, posit_sums::ones{}, e);
+		result.setbits(e);
+		return done;
+	}
+
 	/// the sum of a[i inca] b[i incb] over i < n, rounded once: fdp for posits in memory
 	template<unsigned nbits, unsigned es, typename bt>
 	inline posit<nbits, es, bt> fdp(std::size_t n, const posit<nbits, es, bt>* a, std::size_t inca, const posit<nbits, es, bt>* b, std::size_t incb) {
-#if POSIT_BATCH_AVX2
-		if constexpr (vectorizable<nbits, es, bt>) {
+		if constexpr (posit_sums::supported<nbits, es>) {
 			posit<nbits, es, bt> result;
-			if (n >= 4u && available() && dot(n, a, inca, b, incb, result)) return result;
+			if (dot(n, a, inca, b, incb, result)) return result;
 		}
-#endif
 		quire<posit<nbits, es, bt>> q;
 		for (std::size_t i = 0; i < n; ++i) q += quire_mul(a[i * inca], b[i * incb]);
 		return quire_resolve(q);
@@ -153,12 +169,10 @@ namespace sw { namespace universal { namespace posit_batch {
 	/// the sum of a[i inca] over i < n, rounded once
 	template<unsigned nbits, unsigned es, typename bt>
 	inline posit<nbits, es, bt> fused_sum(std::size_t n, const posit<nbits, es, bt>* a, std::size_t inca = 1u) {
-#if POSIT_BATCH_AVX2
-		if constexpr (vectorizable<nbits, es, bt>) {
+		if constexpr (posit_sums::supported<nbits, es>) {
 			posit<nbits, es, bt> result;
-			if (n >= 4u && available() && sum(n, a, inca, result)) return result;
+			if (sum(n, a, inca, result)) return result;
 		}
-#endif
 		quire<posit<nbits, es, bt>> q;
 		for (std::size_t i = 0; i < n; ++i) q += a[i * inca];
 		return quire_resolve(q);
