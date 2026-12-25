@@ -46,6 +46,7 @@ namespace sw { namespace universal { namespace posit_approximate {
 		attribute static inline void equal(M& r, const V& a, const V& b) noexcept { r = a == b; }                                   \
 		attribute static inline void both(M& r, const M& a, const M& b) noexcept { r = a & b; }                                     \
 		attribute static inline void either(M& r, const M& a, const M& b) noexcept { r = a | b; }                                   \
+		attribute static inline void opposite(M& r, const M& a) noexcept { r = a == M{}; }                                          \
 		attribute static inline void select(V& r, const M& m, const V& a, const V& b) noexcept { r = m ? a : b; }                   \
 		/* x 2^k for an integer k in the lowest bits of a number, where adding shift leaves it */                                   \
 		attribute static inline void scale(V& r, const V& x, const V& k) noexcept {                                                 \
@@ -122,6 +123,7 @@ namespace sw { namespace universal { namespace posit_approximate {
 			typename L::M part[L::parts];
 			friend inline mask operator&(const mask& a, const mask& b) noexcept { mask r; each([&](auto i) { L::both(r.part[i], a.part[i], b.part[i]); }); return r; }
 			friend inline mask operator|(const mask& a, const mask& b) noexcept { mask r; each([&](auto i) { L::either(r.part[i], a.part[i], b.part[i]); }); return r; }
+			friend inline mask operator!(const mask& a) noexcept { mask r; each([&](auto i) { L::opposite(r.part[i], a.part[i]); }); return r; }
 		};
 
 		numbers() = default;
@@ -144,6 +146,7 @@ namespace sw { namespace universal { namespace posit_approximate {
 		friend inline mask operator<(const numbers& a, const numbers& b) noexcept { mask r; each([&](auto i) { L::less(r.part[i], a.part[i], b.part[i]); }); return r; }
 		friend inline mask operator<=(const numbers& a, const numbers& b) noexcept { mask r; each([&](auto i) { L::less_equal(r.part[i], a.part[i], b.part[i]); }); return r; }
 		friend inline mask operator==(const numbers& a, const numbers& b) noexcept { mask r; each([&](auto i) { L::equal(r.part[i], a.part[i], b.part[i]); }); return r; }
+		friend inline mask operator!=(const numbers& a, const numbers& b) noexcept { return !(a == b); }
 		friend inline mask operator>(const numbers& a, const numbers& b) noexcept { return b < a; }
 		friend inline mask operator>=(const numbers& a, const numbers& b) noexcept { return b <= a; }
 
