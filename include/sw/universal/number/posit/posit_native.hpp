@@ -344,12 +344,21 @@ namespace sw { namespace universal { namespace posit_native {
 			for (code i = 0; i < (code(1) << (2u * nbits)); ++i) result[i] = std::uint8_t(compute<op, nbits, es>(i >> nbits, i & mask<nbits>));
 		}
 	};
+	// The same pointer, of which the compiler knows nothing
+	template<typename T>
+	POSIT_NATIVE_INLINE const T* hidden(const T* p) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+		__asm__("" : "+r"(p));
+#endif
+		return p;
+	}
 	// The table, filled by the first call. Every call returns the same address, so a compiler asks once per function
-	// or loop and not once per operation: a test at every operation took a third of the time
+	// or loop and not once per operation: a test at every operation took a third of the time. It must not find out which
+	// address that is: clang with link-time optimization then uses it without the call, and nobody fills the table
 	template<operation op, unsigned nbits, unsigned es>
 	POSIT_NATIVE_CONSTANT const std::uint8_t* results() noexcept {
 		static const operation_table<op, nbits, es> table;
-		return table.result;
+		return hidden(table.result);
 	}
 
 	template<operation op, unsigned nbits, unsigned es>
