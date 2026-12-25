@@ -346,16 +346,21 @@ namespace {
 					Shuffle(x, y, generator);
 				}
 				if (round % 5 == 4) {
-					for (std::size_t k = 0; k < K; ++k) x[k] = y[k] = Posit(round % 2 != 0 ? 1.94 : 0.0);
+					Posit most_bits(2);                                          // the largest one below 2
+					--most_bits;
+					for (std::size_t k = 0; k < K; ++k) x[k] = y[k] = round % 2 != 0 ? most_bits : Posit(0);
 					const Posit p = Posit(double(1 + generator() % 31) / 16.0) * Posit(std::ldexp(1.0, int(generator() % 11)));
 					if (round % 2 == 0) {                                        // p + half of the next step - d steps of the integers + r halves of one
 						Posit next(p);
 						++next;
 						const double step = std::ldexp(1.0, std::ilogb(double(p)) - 12);
 						const std::size_t r = K > 40 ? generator() % std::min<std::size_t>(K - 40, 64) : 0;
-						x[0] = p; x[1] = Posit(0.5 * (double(next) - double(p))); x[2] = Posit(-step * double(generator() % (r / 2 + 2)));
-						for (std::size_t k = 0; k < r; ++k) x[K - 1 - k] = Posit(0.5 * step);      // not among the first 32, which are a sample
+						x[0] = p; x[1] = Posit(0.5 * (double(next) - double(p))); x[2] = Posit(-step * double(generator() % (r + 2)));
 						for (Posit& v : y) v = 1;
+						for (std::size_t k = 0; k < r; ++k) {                    // not among the first 32, which are a sample
+							x[K - 1 - k] = Posit(0.5 * step);
+							if (round % 4 == 0) y[K - 1 - k] = most_bits;
+						}
 					}
 				}
 				if (round % 4 == 1) {
