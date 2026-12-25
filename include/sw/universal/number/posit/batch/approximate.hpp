@@ -25,7 +25,8 @@
 // element in its array: threads may share the rows and columns of a product and the elements of an array in any way.
 //
 // Single values need no function for the same idea: a loop that keeps its variables in doubles and converts them to
-// posits where they are stored, double x(p) ... p = x, rounds as rarely.
+// posits where they are stored, double x(p) ... p = x, rounds as rarely. With 16 and 32 bits a step of Runge-Kutta for
+// the Lorenz system is 5 times as fast that way as with unpacked<posit>, one of Newton for a stiff system 1.6 to 1.9 times.
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -273,7 +274,8 @@ namespace sw { namespace universal { namespace posit_approximate {
 	///                      w (x - y)^2                1.9     1.7     1.6     1.9     1.9     2.1
 	///     cycles per term of the last one             1.9     1.8     1.9     2.7     2.7     4.4
 	///     its sums that differ, as posits               0       0    12 %   0.5 %   0.5 %   0.5 %
-	///     their largest relative error, here            0    5e-10   4e-10    3e-9    3e-9   7e-16
+	///     their largest relative error, here            0   5e-10   4e-10    3e-9    3e-9   5e-16
+	///                      fused_sum(), a posit      0.98    0.26    0.16  0.0023  0.0006    9e-9
 	///
 	/// Error: that of the terms, each of which is a float or a double. They are added in doubles, which loses less than a posit of
 	/// 32 bits can show, unless the terms cancel to a millionth of their size. NaN if a NaR is among the terms.
