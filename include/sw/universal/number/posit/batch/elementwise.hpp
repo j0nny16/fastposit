@@ -160,6 +160,15 @@ namespace sw { namespace universal { namespace posit_batch {
 		else { std::uint32_t u; std::memcpy(&u, &v, 4u); return _mm256_set1_epi32(static_cast<int>(u)); }
 	}
 
+	// Functions of registers of encodings say what they make of an operand
+	struct on_encodings {
+		template<typename Posit> POSIT_AVX2_INLINE static elements<Posit> operand(const Posit* p) noexcept { return { p }; }
+		template<typename Posit> POSIT_AVX2_INLINE static repeated operand(const Posit& v) noexcept { return { broadcast(v) }; }
+	};
+	/// r[i] = f(x[i]...); an x is a pointer, or a value for all elements
+	template<typename F, typename Posit, typename... X>
+	POSIT_AVX2 inline void compute_each(std::size_t n, const F f, Posit* r, const X&... x) noexcept { each(n, f, r, F::operand(x)...); }
+
 	/// an operation on blocks as a function of registers of encodings
 	template<typename Block, typename Op>
 	struct in_blocks {
@@ -190,20 +199,13 @@ namespace sw { namespace universal { namespace posit_batch {
 			return Op::finish(Block::write(t), k.x...);
 		}
 	};
-	/// r[i] = Op(x[i]...); an x is a pointer, or a value for all elements
-	template<typename Block, typename Op, typename Posit, typename... X>
-	POSIT_AVX2 inline void compute_in_blocks(std::size_t n, Posit* r, const X&... x) noexcept {
-		using F = in_blocks<Block, Op>;
-		each(n, F{}, r, F::operand(x)...);
-	}
-
 	// Eight bytes from a table, each in the lowest byte of 32 bits
 	POSIT_AVX2_INLINE __m256i look_up_bytes(const std::uint8_t* table, __m256i index) noexcept {
 		return _mm256_mask_i32gather_epi32(_mm256_setzero_si256(), reinterpret_cast<const int*>(table), index, complete_mask(), 1);
 	}
 	/// The results of all pairs of 8-bit encodings. A difference is a sum with -b, whose encoding is that of b, negated
 	template<bool difference>
-	struct from_pairs {
+	struct from_pairs : on_encodings {
 		const std::uint8_t* table;
 		POSIT_AVX2_INLINE __m256i operator()(__m256i a, __m256i b) const noexcept {
 			if constexpr (difference) b = _mm256_sub_epi8(_mm256_setzero_si256(), b);
@@ -215,7 +217,7 @@ namespace sw { namespace universal { namespace posit_batch {
 		}
 	};
 	/// the results of all 8-bit encodings, for one operand, or with one value for all elements
-	struct from_bytes {
+	struct from_bytes : on_encodings {
 		const std::uint8_t* table;
 		POSIT_AVX2_INLINE __m256i operator()(__m256i a) const noexcept {
 			const __m256i low = _mm256_set1_epi32(255);
@@ -248,17 +250,16 @@ namespace sw { namespace universal { namespace posit_batch {
 		static const roots table;
 		return table.result;
 	}
-	template<bool difference, typename Posit>
-	POSIT_AVX2 inline void look_up_pairs(std::size_t n, const std::uint8_t* table, Posit* r, const Posit* a, const Posit* b) noexcept {
-		each(n, from_pairs<difference>{ table }, r, elements<Posit>{ a }, elements<Posit>{ b });
-	}
-	template<bool difference, typename Posit>
-	POSIT_AVX2 inline void look_up_pairs(std::size_t n, const std::uint8_t* table, Posit* r, const Posit* a, const Posit& b) noexcept {
-		each(n, from_pairs<difference>{ table }, r, elements<Posit>{ a }, repeated{ broadcast(b) });
-	}
-	template<typename Posit>
-	POSIT_AVX2 inline void look_up_each(std::size_t n, const std::uint8_t* table, Posit* r, const Posit* a) noexcept {
-		each(n, from_bytes{ table }, r, elements<Posit>{ a });
+	/// r[i] = a[i] op b[i]; an operand may be one value for all elements, but not both
+	template<posit_native::operation op, unsigned es, typename Posit, typename A, typename B>
+	inline void look_up_arithmetic(std::size_t n, Posit* r, const A& a, const B& b) noexcept {
+		using operation = posit_native::operation;
+		constexpr bool difference = op == operation::sub;
+		const std::uint8_t* const table = pair_table<difference ? operation::add : op, es>();
+		// one value selects a row of the table, if that is symmetric. a - b = a + -b
+		if constexpr (!std::is_pointer_v<B> && op != operation::div) compute_each(n, from_bytes{ {}, table + 256u * std::uint8_t((difference ? -b : b).code()) }, r, a);
+		else if constexpr (!std::is_pointer_v<A> && (op == operation::add || op == operation::mul)) look_up_arithmetic<op, es>(n, r, b, a);
+		else compute_each(n, from_pairs<difference>{ {}, table }, r, a, b);
 	}
 
 	///////////////////////////////////////////////////////////////////
@@ -273,18 +274,10 @@ namespace sw { namespace universal { namespace posit_batch {
 	/// r[i] = a[i] op b[i], or a[i] op b for one value b, if there is vector code for that
 	template<posit_native::operation op, unsigned nbits, unsigned es, typename bt, typename Second>
 	inline bool vector_arithmetic(std::size_t n, posit<nbits, es, bt>* r, const posit<nbits, es, bt>* a, const Second& b) noexcept {
-		using operation = posit_native::operation;
 		if constexpr (vectorizable<nbits, es, bt>) {
 			if (!use_vectors<nbits, es, bt>(n)) return false;
-			if constexpr (posit_native::tabulated<nbits>) {
-				constexpr bool difference = op == operation::sub;
-				if constexpr (std::is_pointer_v<Second> || op == operation::div) look_up_pairs<difference>(n, pair_table<difference ? operation::add : op, es>(), r, a, b);
-				else {   // a row of the table, which is symmetric; a - b = a + -b
-					const std::size_t row = (op == operation::sub) ? (0u - b.code()) & 255u : b.code();
-					look_up_each(n, pair_table<(op == operation::mul) ? operation::mul : operation::add, es>() + 256u * row, r, a);
-				}
-			}
-			else compute_in_blocks<block<nbits, es>, typename operations<nbits, es>::template arithmetic<op>>(n, r, a, b);
+			if constexpr (posit_native::tabulated<nbits>) look_up_arithmetic<op, es>(n, r, a, b);
+			else compute_each(n, in_blocks<block<nbits, es>, typename operations<nbits, es>::template arithmetic<op>>{}, r, a, b);
 			return true;
 		}
 		else return false;
@@ -294,7 +287,7 @@ namespace sw { namespace universal { namespace posit_batch {
 	#define POSIT_BATCH_IN_BLOCKS(op, ...)                                                             \
 		if constexpr (vectorizable<nbits, es, bt>) {                                                   \
 			if (use_vectors<nbits, es, bt>(n)) {                                                       \
-				compute_in_blocks<block<nbits, es>, typename operations<nbits, es>::op>(n, r, __VA_ARGS__); \
+				compute_each(n, in_blocks<block<nbits, es>, typename operations<nbits, es>::op>{}, r, __VA_ARGS__); \
 				return;                                                                                \
 			}                                                                                          \
 		}
@@ -335,7 +328,7 @@ namespace sw { namespace universal { namespace posit_batch {
 	inline void sqrt(std::size_t n, const posit<nbits, es, bt>* a, posit<nbits, es, bt>* r) {
 #if POSIT_BATCH_AVX2
 		if constexpr (vectorizable<nbits, es, bt> && posit_native::tabulated<nbits>) {
-			if (use_vectors<nbits, es, bt>(n)) { look_up_each(n, root_table<es>(), r, a); return; }
+			if (use_vectors<nbits, es, bt>(n)) { compute_each(n, from_bytes{ {}, root_table<es>() }, r, a); return; }
 		}
 		else
 #endif
