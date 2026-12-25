@@ -172,6 +172,7 @@ namespace sw { namespace universal { namespace posit_batch {
 			if (n % 8 != 0) Eight::load(x + n - 8).to(y + n - 8);       // some once more
 			return;
 		}
+		if (n == 0) return;                                              // x may be null, which memcpy does not take
 		alignas(32) unsigned char part[nbits] = {};
 		alignas(32) Real out[8];
 		std::memcpy(part, x, n * sizeof(*x));
@@ -232,7 +233,7 @@ namespace sw { namespace universal { namespace posit_batch {
 			const __m128i c[4] = { _mm_unpacklo_epi32(b0, b2), _mm_unpackhi_epi32(b0, b2), _mm_unpacklo_epi32(b1, b3), _mm_unpackhi_epi32(b1, b3) };
 			for (std::ptrdiff_t i = 0; i < 4; ++i) {
 				_mm_storel_epi64(reinterpret_cast<__m128i*>(out + 2 * i * step), c[i]);
-				_mm_storeh_pd(reinterpret_cast<double*>(out + (2 * i + 1) * step), _mm_castsi128_pd(c[i]));
+				_mm_storeh_pi(reinterpret_cast<__m64*>(out + (2 * i + 1) * step), _mm_castsi128_ps(c[i]));      // needs no alignment
 			}
 		}
 		else if constexpr (nbits == 16u) {

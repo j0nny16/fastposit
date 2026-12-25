@@ -65,6 +65,7 @@ namespace sw { namespace universal { namespace posit_batch {
 			_mm256_storeu_si256(reinterpret_cast<__m256i*>(places + found), _mm256_add_epi32(here, first));
 			found += std::size_t(std::popcount(set));
 		};
+		if (n == 0) return 0;                                            // x may be null, which memcpy does not take
 		if (n < 8) {
 			alignas(32) unsigned char part[nbits] = {};
 			std::memcpy(part, x, n * sizeof(*x));
