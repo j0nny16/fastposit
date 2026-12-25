@@ -62,10 +62,9 @@ namespace posit_unpacked {
 		double addend[4096];
 
 		constexpr nearest_table() noexcept : addend{} {
-			constexpr int limit = int(posit_word::max_scale<nbits, es>);
 			for (int i = 0; i < 4096; ++i) {
-				const int  exponent = i & 2047, e = exponent - 1023, k = e >> es;
-				const bool even     = e >= -limit && e < limit && int(nbits) - 3 - int(es) - (k ^ (k >> 31)) >= 0;
+				const int  exponent = i & 2047, k = (exponent - 1023) >> es;
+				const bool even     = int(nbits) - 3 - int(es) >= (k ^ (k >> 31));     // the regime leaves room for all exponent bits
 				addend[i] = (even || exponent == 0) ? posit_native::rounding<nbits, es>.addend[i] : std::bit_cast<double>(posit_native::quiet_nan);
 			}
 		}
@@ -81,7 +80,6 @@ namespace posit_unpacked {
 	// the rare results that a double leaves open
 	template<posit_native::operation op, unsigned nbits, unsigned es>
 	POSIT_UNPACKED_COLD double nearest_result(double x, double y) noexcept {
-		if (x != x || y != y) return std::bit_cast<double>(posit_native::quiet_nan);
 		return posit_native::value<nbits, es>(posit_native::complete<op, nbits, es>(posit_native::encode<nbits, es>(x), posit_native::encode<nbits, es>(y)));
 	}
 	template<unsigned nbits, unsigned es>
@@ -90,7 +88,6 @@ namespace posit_unpacked {
 	}
 	template<unsigned nbits, unsigned es>
 	POSIT_UNPACKED_COLD double nearest_fma(double x, double y, double z) noexcept {
-		if (x != x || y != y || z != z) return std::bit_cast<double>(posit_native::quiet_nan);
 		return posit_native::value<nbits, es>(posit_native::complete_fma<nbits, es>(posit_native::encode<nbits, es>(x), posit_native::encode<nbits, es>(y), posit_native::encode<nbits, es>(z)));
 	}
 
