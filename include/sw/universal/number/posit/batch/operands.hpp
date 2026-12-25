@@ -59,6 +59,20 @@ namespace sw { namespace universal { namespace posit_batch {
 		return power_of_two(int(posit_word::double_bits<nbits, es>(code) >> 52) - 1023 - (rest > int(es) ? rest - int(es) : 0));
 	}
 
+	/// The first n < 32 bytes at from, with zeros behind them. A copy through memory would hold up the load that follows it
+	POSIT_AVX2_INLINE __m256i first_bytes(const void* from, std::size_t n) noexcept {
+		const unsigned char* const p = static_cast<const unsigned char*>(from);
+		const std::size_t words = n / 4u, more = n % 4u;
+		const __m256i index = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7), end = _mm256_set1_epi32(int(words));
+		__m256i x = _mm256_maskload_epi32(reinterpret_cast<const int*>(p), _mm256_cmpgt_epi32(end, index));
+		if (more != 0u) {
+			const unsigned char* const q = p + 4u * words;
+			const unsigned tail = unsigned(q[0]) | unsigned(q[more / 2u]) << (8u * (more / 2u)) | unsigned(q[more - 1u]) << (8u * (more - 1u));
+			x = _mm256_or_si256(x, _mm256_and_si256(_mm256_set1_epi32(int(tail)), _mm256_cmpeq_epi32(end, index)));
+		}
+		return x;
+	}
+
 	/// The range of posits that come in several arrays, from the smallest and the largest encoding of their magnitudes
 	template<unsigned nbits, unsigned es, typename bt>
 	class extent_finder {
@@ -71,8 +85,7 @@ namespace sw { namespace universal { namespace posit_batch {
 
 		POSIT_AVX2 void add(const posit<nbits, es, bt>* x, std::size_t n) noexcept {
 			__m256i top = _mm256_load_si256(reinterpret_cast<const __m256i*>(top_)), low = _mm256_load_si256(reinterpret_cast<const __m256i*>(low_));
-			const auto take = [&](const void* from) POSIT_AVX2_STEP {
-				const __m256i u = _mm256_loadu_si256(static_cast<const __m256i*>(from));
+			const auto take_vector = [&](__m256i u) POSIT_AVX2_STEP {
 				// a zero, less one, is the largest number
 				if constexpr (nbits == 8u) {
 					const __m256i m = _mm256_abs_epi8(u);
@@ -87,15 +100,12 @@ namespace sw { namespace universal { namespace posit_batch {
 					top = _mm256_max_epu32(top, m); low = _mm256_min_epu32(low, _mm256_sub_epi32(m, _mm256_set1_epi32(1)));
 				}
 			};
+			const auto take = [&](const posit<nbits, es, bt>* from) POSIT_AVX2_STEP { take_vector(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(from))); };
 			std::size_t i = 0;
 			for (; i + step <= n; i += step) take(x + i);
 			if (i < n) {
 				if (n >= step) take(x + n - step);                     // some once more
-				else {
-					alignas(32) Code part[step] = {};
-					std::memcpy(part, x, n * sizeof(Code));
-					take(part);
-				}
+				else take_vector(first_bytes(x, n * sizeof(Code)));
 			}
 			_mm256_store_si256(reinterpret_cast<__m256i*>(top_), top);
 			_mm256_store_si256(reinterpret_cast<__m256i*>(low_), low);

@@ -227,8 +227,8 @@ namespace sw { namespace universal { namespace posit_batch {
 
 		// 32 terms as integers, and a bit for every one that may have a rest
 		template<typename bt>
-		POSIT_AVX2_INLINE unsigned integers(const posit<8, es, bt>* from, __m256i& x0, __m256i& x1) const noexcept {
-			const __m256i codes = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(from));
+		POSIT_AVX2_INLINE unsigned integers(const posit<8, es, bt>* from, __m256i& x0, __m256i& x1) const noexcept { return integers(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(from)), x0, x1); }
+		POSIT_AVX2_INLINE unsigned integers(__m256i codes, __m256i& x0, __m256i& x1) const noexcept {
 			table_->integers(_mm256_permute4x64_epi64(codes, 0xD8), x0, x1);
 			return table_->leaves_rests() ? table_->with_rests(codes) : 0u;
 		}
@@ -265,6 +265,7 @@ namespace sw { namespace universal { namespace posit_batch {
 					at = K_ - 32u;
 					open = integers(from + at, x0, x1) & (~0u << (k - at));
 				}
+				else if constexpr (sizeof(T) == 1u) open = integers(first_bytes(from, K_), x0, x1);
 				else {
 					alignas(32) T part[32] = {};
 					std::memcpy(static_cast<void*>(part), from, K_ * sizeof(T));
@@ -614,7 +615,7 @@ namespace sw { namespace universal { namespace posit_batch {
 		/// c may be null, otherwise range_c is that of all its elements
 		integer_block(const operand<T>& a, const extent& range_a, const integer_table<es>& table_a, const integer_rows<es>& x, std::size_t rows,
 		              const extent& range_b, const integer_table<es>& table_b, std::size_t K, const extent& range_c, statistics* count)
-			: a_(a), x_(x), rows_(rows), K_(K), most_rows_(std::min(rows, block_rows)), upper_(most_rows_ * most_panels * width), count_(count),
+			: a_(a), x_(x), rows_(rows), K_(K), most_rows_(std::min(rows, block_rows)), upper_(most_rows_ * panels_at_once(most_rows_) * width), count_(count),
 			  exponent_(table_a.exponent() + table_b.exponent()), unit_(power_of_two(exponent_)), per_unit_(power_of_two(-exponent_)), step_a_(table_a.step()),
 			  largest_a_(range_a.largest), largest_sum_(largest_product(range_a, range_b, table_a, table_b) * double(K)), step_c_(std::min(1.0, range_c.unit * per_unit_)),
 			  sums_(2u * upper_), row_bound_(rows) {
@@ -644,8 +645,6 @@ namespace sw { namespace universal { namespace posit_batch {
 		}
 
 	private:
-		static constexpr std::size_t most_panels = 5;
-
 		// The integer sums of rows i0 .. i0 + rows - 1. Whether they are in halves
 		bool add_up(const Panel* y, std::size_t panels, std::size_t i0, std::size_t rows) noexcept {
 			// the largest sum of a block has to be below 2^31
