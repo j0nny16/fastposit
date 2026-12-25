@@ -10,6 +10,7 @@
 #include <universal/number/posit/posit.hpp>
 #include <universal/number/posit/batch.hpp>
 #include <universal/verification/test_suite.hpp>
+#include <cmath>
 #include <cstdint>
 #include <random>
 #include <tuple>
@@ -176,6 +177,74 @@ namespace {
 		return nrOfFailedTests;
 	}
 
+	/// Results next to a tie between two posits, much closer than the native numbers can tell that compute them. Random
+	/// operands of 32 bits have no such results. In formulas and in the operations on arrays
+	template<typename Posit>
+	int VerifyNearTies(bool reportTestCases, std::size_t n) {
+		constexpr int digits = int(Posit::nbits) - 2 - int(Posit::es);                   // of a posit between 1/2 and 2
+		constexpr std::uint64_t one = std::uint64_t(1) << digits, half = one / 2;
+		std::mt19937_64 generator(2);
+		const auto below = [&](std::uint64_t limit) { return std::uint64_t(generator() % limit); };
+		const auto number = [&](std::uint64_t integer, int scale) { return Posit(std::ldexp(below(2) ? double(integer) : -double(integer), scale)); };
+		const auto inverse = [](std::uint64_t odd) {                                     // modulo 2^64
+			std::uint64_t x = odd;
+			for (int i = 0; i < 5; ++i) x *= 2 - odd * x;
+			return x;
+		};
+
+		std::vector<Posit> a(n), b(n), c(n), d(n, Posit(1)), r(n), reference(n);
+		for (std::size_t i = 0; i < n; ++i) {
+			std::uint64_t x, y, rest;
+			switch (i % 4) {
+			case 0:       // a / b = t / 2^(digits+1) and a tiny rest, for an odd t with one digit more than a posit
+				do {
+					const std::uint64_t t = (one + below(one)) | 1u;
+					rest = 2 * below(8) - 7;                                             // -7, -5, ... 7
+					y = rest * inverse(t) % (2 * one);
+					x = (t * y - rest) / (2 * one);
+				} while (y < half || y >= one);
+				a[i] = number(x, 1 - digits); b[i] = number(y, 1 - digits);
+				break;
+			case 1:       // a b ends in half a unit of a posit and a tiny rest, and c is a number of units
+				do {
+					x = (half + below(half)) | 1u;
+					rest = 2 * below(8) - 7;
+					y = (half + rest) * inverse(x) % one;
+				} while (x * y < half * one);
+				a[i] = number(x, -digits); b[i] = number(y, -digits); c[i] = number(below(half / 2), -digits);
+				break;
+			case 2:       // a b is a tie, and c is tiny
+				a[i] = number((half + below(half / 4)) | 1u, 1 - digits); b[i] = Posit(1.5);
+				c[i] = number(half + below(half), -2 * digits - int(below(2 * digits)));
+				break;
+			default:      // a b is half a unit of c, and a little more
+				a[i] = number(1, -digits); b[i] = number(half + below(8), 1 - digits); c[i] = number(half + below(half), 1 - digits);
+				break;
+			}
+		}
+
+		int nrOfFailedTests = 0;
+		const auto check = [&](const char* formula, auto f, auto on_arrays) {
+			for (std::size_t i = 0; i < n; ++i) reference[i] = f(a[i], b[i], c[i], d[i]);
+			posit_batch::transform(n, f, r.data(), a.data(), b.data(), c.data(), d.data());
+			nrOfFailedTests += Compare(formula, n, r.data(), reference.data(), reportTestCases);
+			on_arrays();
+			nrOfFailedTests += Compare(formula, n, r.data(), reference.data(), reportTestCases);
+		};
+		const Posit s(1.5), t(1);
+		check("x / y", [](const auto& x, const auto& y, const auto&, const auto&) { return x / y; }, [&] { posit_batch::div(n, a.data(), b.data(), r.data()); });
+		check("x * y", [](const auto& x, const auto& y, const auto&, const auto&) { return x * y; }, [&] { posit_batch::mul(n, a.data(), b.data(), r.data()); });
+		check("fma(x, y, z)", [](const auto& x, const auto& y, const auto& z, const auto&) { return fma(x, y, z); },
+			[&] { posit_batch::fma(n, a.data(), b.data(), c.data(), r.data()); });
+		check("fmma(x, s, z, t)", [=](const auto& x, const auto&, const auto& z, const auto&) { return fmma(x, s, z, t); },
+			[&] { posit_batch::fmma(n, a.data(), s, c.data(), t, r.data()); });
+		check("fmma(z, t, x, s)", [=](const auto& x, const auto&, const auto& z, const auto&) { return fmma(z, t, x, s); },
+			[&] { posit_batch::fmma(n, c.data(), t, a.data(), s, r.data()); });
+		// the second product is rounded before it is added: here that is the one with all digits
+		check("fmma(z, w, x, y)", [](const auto& x, const auto& y, const auto& z, const auto& w) { return fmma(z, w, x, y); }, [] {});
+		return nrOfFailedTests;
+	}
+
 	template<typename Posit>
 	int VerifyTransform(bool reportTestCases, std::size_t nrOfRandoms) {
 		int nrOfFailedTestCases = 0;
@@ -185,6 +254,7 @@ namespace {
 		nrOfFailedTestCases += ReportTestResult(VerifyOperators(reportTestCases, a, b, Posit(0.3), Posit(-7)), tag, "operators");
 		nrOfFailedTestCases += ReportTestResult(VerifyOperators(reportTestCases, a, b, Posit(SpecificValue::maxpos), Posit(SpecificValue::minneg)), tag, "large and small values");
 		nrOfFailedTestCases += ReportTestResult(VerifyChains(reportTestCases, a, b), tag, "chains of operations");
+		nrOfFailedTestCases += ReportTestResult(VerifyNearTies<Posit>(reportTestCases, 20000), tag, "next to a tie");
 		return nrOfFailedTestCases;
 	}
 }
