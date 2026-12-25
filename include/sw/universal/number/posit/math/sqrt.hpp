@@ -62,16 +62,8 @@ namespace sw { namespace universal {
 	// remainder as the sticky bit, then one rounding through posit's encoder.  sqrt(0) = 0,
 	// sqrt(NaR) = NaR, and a negative argument is NaR.
 	template<unsigned nbits, unsigned es, typename bt>
-	inline posit<nbits, es, bt> sqrt(const posit<nbits, es, bt>& a) {
+	inline posit<nbits, es, bt> general_sqrt(const posit<nbits, es, bt>& a) {
 		using Posit = posit<nbits, es, bt>;
-		if constexpr (posit_native::supported<nbits, es>) {
-			Posit root;
-			return root.setbits(posit_native::sqrt<nbits, es>(a.code()));
-		}
-		else if constexpr (posit_word::supported<nbits, es>) {
-			Posit root;
-			return root.setbits(posit_word::sqrt<nbits, es>(a.encoding()));
-		}
 		if (a.iszero() || a.isnar()) return a;
 		if (a.isneg()) return Posit(SpecificValue::nar);
 		if constexpr (nbits > 64) {
@@ -136,6 +128,14 @@ namespace sw { namespace universal {
 			Posit p;
 			return p.setpositive(halfExponent + 63, fraction, 64u);
 		}
+	}
+
+	template<unsigned nbits, unsigned es, typename bt>
+	POSIT_NATIVE_INLINE posit<nbits, es, bt> sqrt(const posit<nbits, es, bt>& a) {
+		using Posit = posit<nbits, es, bt>;
+		if constexpr (posit_native::supported<nbits, es>) return Posit().setbits(posit_native::sqrt<nbits, es>(a.code()));
+		else if constexpr (posit_word::supported<nbits, es>) return Posit().setbits(posit_word::sqrt<nbits, es>(a.encoding()));
+		else return general_sqrt(a);
 	}
 
 	// reciprocal sqrt

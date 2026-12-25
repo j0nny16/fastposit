@@ -726,12 +726,15 @@ public:
 #endif
 		}
 	}
-	constexpr void setbits(uint64_t value) noexcept {
+	// a call would keep the blocks in memory, for one instruction
+	[[gnu::always_inline]] constexpr void setbits(uint64_t value) noexcept {
 		if constexpr (isWordSized) {
 			if constexpr (nbits < 64) value &= (uint64_t(1) << nbits) - 1u;   // null the bits outside of nbits
 			store_blocks(_block, value);
-			return;
 		}
+		else set_each_block(value);
+	}
+	constexpr void set_each_block(uint64_t value) noexcept {
 		if constexpr (1 == nrBlocks) {
 			_block[0] = value & storageMask;
 		}

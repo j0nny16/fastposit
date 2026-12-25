@@ -92,18 +92,7 @@ namespace sw { namespace universal { namespace posit_sums {
 	/////////////////////////////////////////////////////////////////////////////////
 	// the sum
 
-	/// Whether all numbers off from a native sum s by at most the unit roundoff times m round to one posit, and its encoding.
-	/// False for a NaN
-	template<unsigned nbits, unsigned es>
-	POSIT_NATIVE_INLINE bool settled(double s, double m, code& result) noexcept {
-		using namespace posit_native;
-		const double e = m * (0x1p-53 * 1.0001);                            // the factor is for the roundings in m
-		const double addend = addend_of(rounding<nbits, es>.addend, s), t = s + addend, half = half_step(addend);
-		result = encoding_in<nbits>(t);
-		// The next number halfway between two posits is half a step less |s - (t - addend)| away from s where posits are evenly
-		// spaced. Below a power of two steps may be shorter, by a factor of up to 8: there the second condition is enough
-		return (std::fabs(s - (t - addend)) + e < half && 8.0 * e < half) || (e == 0.0 && t == t);
-	}
+	using posit_native::settled;
 
 	// a native sum, and the magnitudes of all its partial sums that may be rounded, as far as they are needed
 	template<unsigned nbits, unsigned es, bool exact>

@@ -91,6 +91,12 @@ namespace posit_unpacked {
 		return posit_native::value<nbits, es>(posit_native::complete_fma<nbits, es>(posit_native::encode<nbits, es>(x), posit_native::encode<nbits, es>(y), posit_native::encode<nbits, es>(z)));
 	}
 
+	template<unsigned nbits, unsigned es>
+	POSIT_UNPACKED_COLD double nearest_fmma(double x, double y, double z, double w) noexcept {
+		using namespace posit_native;
+		return value<nbits, es>(complete_fmma<nbits, es>(encode<nbits, es>(x), encode<nbits, es>(y), encode<nbits, es>(z), encode<nbits, es>(w)));
+	}
+
 	/////////////////////////////////////////////////////////////////////////////////
 	// arithmetic on each of the three forms
 
@@ -174,6 +180,16 @@ namespace posit_unpacked {
 				return r;
 			}
 		}
+		// x y + z w, as in posit_native.hpp
+		POSIT_NATIVE_INLINE static storage fmma(storage x, storage y, storage z, storage w) noexcept {
+			if constexpr (!posit_native::fused<nbits, es>) return from(universal::fmma(to(x), to(y), to(z), to(w)));
+			else {
+				const double q = z * w, s = narrow ? x * y + q : std::fma(x, y, q), m = addend_of(s), r = (s + m) - m, half = posit_native::half_step(m);
+				const double e = narrow ? 0.0 : (std::fabs(s) + std::fabs(q)) * (0x1p-53 * 1.0001);
+				if (!((std::fabs(s - r) + e < half) & (8.0 * e < half))) [[unlikely]] return nearest_fmma<nbits, es>(x, y, z, w);
+				return r;
+			}
+		}
 
 		POSIT_NATIVE_INLINE static storage neg(storage x) noexcept { return -x; }
 		POSIT_NATIVE_INLINE static storage abs(storage x) noexcept { return std::fabs(x); }
@@ -199,6 +215,7 @@ namespace posit_unpacked {
 		POSIT_NATIVE_INLINE static storage div(storage x, storage y) noexcept { return posit_native::div<nbits, es>(x, y); }
 		POSIT_NATIVE_INLINE static storage sqrt(storage x) noexcept { return posit_native::sqrt<nbits, es>(x); }
 		POSIT_NATIVE_INLINE static storage fma(storage x, storage y, storage z) noexcept { return posit_native::fma<nbits, es>(x, y, z); }
+		POSIT_NATIVE_INLINE static storage fmma(storage x, storage y, storage z, storage w) noexcept { return posit_native::fmma<nbits, es>(x, y, z, w); }
 		POSIT_NATIVE_INLINE static storage neg(storage x) noexcept { return (0u - x) & posit_native::mask<nbits>; }
 		POSIT_NATIVE_INLINE static std::int32_t extended(storage x) noexcept { return std::int32_t(x << (32u - nbits)); }
 		POSIT_NATIVE_INLINE static storage abs(storage x) noexcept { return (extended(x) < 0) ? neg(x) : x; }
@@ -223,6 +240,7 @@ namespace posit_unpacked {
 		static storage div(const storage& x, const storage& y) { return x / y; }
 		static storage sqrt(const storage& x) { return universal::sqrt(x); }
 		static storage fma(const storage& x, const storage& y, const storage& z) { return universal::fma(x, y, z); }
+		static storage fmma(const storage& x, const storage& y, const storage& z, const storage& w) { return universal::fmma(x, y, z, w); }
 		static storage neg(const storage& x) { return -x; }
 		static storage abs(const storage& x) { return x.abs(); }
 		static bool isnar(const storage& x) noexcept { return x.isnar(); }
@@ -331,7 +349,7 @@ public:
 	POSIT_NATIVE_INLINE friend unpacked fabs(const unpacked& a) { return unpacked(raw{}, A::abs(a.x)); }
 	POSIT_NATIVE_INLINE friend unpacked sqrt(const unpacked& a) { return unpacked(raw{}, A::sqrt(a.x)); }
 	POSIT_NATIVE_INLINE friend unpacked fma(const unpacked& a, const unpacked& b, const unpacked& c) { return unpacked(raw{}, A::fma(a.x, b.x, c.x)); }
-	friend unpacked fmma(const unpacked& a, const unpacked& b, const unpacked& c, const unpacked& d, bool opIsAdd = true) { return universal::fmma(a.pack(), b.pack(), c.pack(), d.pack(), opIsAdd); }
+	POSIT_NATIVE_INLINE friend unpacked fmma(const unpacked& a, const unpacked& b, const unpacked& c, const unpacked& d, bool opIsAdd = true) { return unpacked(raw{}, A::fmma(a.x, b.x, c.x, opIsAdd ? d.x : A::neg(d.x))); }
 
 	POSIT_NATIVE_INLINE friend unpacked min(const unpacked& a, const unpacked& b) { return unpacked(raw{}, A::min(a.x, b.x)); }
 	POSIT_NATIVE_INLINE friend unpacked max(const unpacked& a, const unpacked& b) { return unpacked(raw{}, A::max(a.x, b.x)); }

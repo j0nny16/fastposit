@@ -194,23 +194,34 @@ namespace posit_fused {
 ///////////////////////////////////////////////////////////////////////////////
 // FMA: fused multiply-add, a*b + c, rounded once
 
+namespace posit_fused {
+	template<unsigned nbits, unsigned es, typename bt>
+	posit<nbits, es, bt> fma_of_terms(const posit<nbits, es, bt>& a, const posit<nbits, es, bt>& b, const posit<nbits, es, bt>& c) {
+		constexpr std::size_t N = capacity<nbits, es, bt>();
+		constexpr std::int64_t F = posit<nbits, es, bt>::fbits;
+		if (a.isnar() || b.isnar() || c.isnar()) { posit<nbits, es, bt> r; r.setnar(); return r; }
+		const term<N> product = mul(from_posit<N>(a), from_posit<N>(b));
+		return round<N, nbits, es, bt>(add(product, from_posit<N>(c), F, 0));
+	}
+	template<unsigned nbits, unsigned es, typename bt>
+	posit<nbits, es, bt> fmma_of_terms(const posit<nbits, es, bt>& a, const posit<nbits, es, bt>& b, const posit<nbits, es, bt>& c, const posit<nbits, es, bt>& d, bool opIsAdd) {
+		constexpr std::size_t N = capacity<nbits, es, bt>();
+		constexpr std::int64_t F = posit<nbits, es, bt>::fbits;
+		if (a.isnar() || b.isnar() || c.isnar() || d.isnar()) { posit<nbits, es, bt> r; r.setnar(); return r; }
+		const term<N> ab = mul(from_posit<N>(a), from_posit<N>(b));
+		term<N> cd = mul(from_posit<N>(c), from_posit<N>(d));
+		if (!opIsAdd) cd.negative = !cd.negative;
+		return round<N, nbits, es, bt>(add(ab, cd, F, 0));
+	}
+}
+
 template<unsigned nbits, unsigned es, typename bt>
-posit<nbits, es, bt> fma(const posit<nbits, es, bt>& a, const posit<nbits, es, bt>& b,
-                         const posit<nbits, es, bt>& c) {
-	if constexpr (posit_native::fused<nbits, es>) {
-		posit<nbits, es, bt> r;
-		return r.setbits(posit_native::fma<nbits, es>(a.code(), b.code(), c.code()));
-	}
-	else if constexpr (posit_word::supported<nbits, es>) {
-		posit<nbits, es, bt> r;
-		return r.setbits(posit_word::fma<nbits, es>(a.encoding(), b.encoding(), c.encoding()));
-	}
-	using namespace posit_fused;
-	constexpr std::size_t N = capacity<nbits, es, bt>();
-	constexpr std::int64_t F = posit<nbits, es, bt>::fbits;
-	if (a.isnar() || b.isnar() || c.isnar()) { posit<nbits, es, bt> r; r.setnar(); return r; }
-	const term<N> product = mul(from_posit<N>(a), from_posit<N>(b));
-	return round<N, nbits, es, bt>(add(product, from_posit<N>(c), F, 0));
+POSIT_NATIVE_INLINE posit<nbits, es, bt> fma(const posit<nbits, es, bt>& a, const posit<nbits, es, bt>& b,
+                                             const posit<nbits, es, bt>& c) {
+	using Posit = posit<nbits, es, bt>;
+	if constexpr (posit_native::fused<nbits, es>) return Posit().setbits(posit_native::fma<nbits, es>(a.code(), b.code(), c.code()));
+	else if constexpr (posit_word::supported<nbits, es>) return Posit().setbits(posit_word::fma<nbits, es>(a.encoding(), b.encoding(), c.encoding()));
+	else return posit_fused::fma_of_terms(a, b, c);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -235,27 +246,16 @@ posit<nbits, es, bt> fam(const posit<nbits, es, bt>& a, const posit<nbits, es, b
 // FMMA: fused multiply-multiply-add, a*b + c*d, or a*b - c*d when opIsAdd is false, rounded once
 
 template<unsigned nbits, unsigned es, typename bt>
-posit<nbits, es, bt> fmma(const posit<nbits, es, bt>& a, const posit<nbits, es, bt>& b,
-                          const posit<nbits, es, bt>& c, const posit<nbits, es, bt>& d,
-                          bool opIsAdd = true) {
-	if constexpr (posit_native::fused<nbits, es> && posit_native::narrow<nbits, es>) {
-		posit<nbits, es, bt> r;
-		const posit_native::code last = opIsAdd ? d.code() : posit_native::code(posit_word::negate<nbits>(d.code()));
-		return r.setbits(posit_native::fmma<nbits, es>(a.code(), b.code(), c.code(), last));
-	}
-	else if constexpr (posit_word::supported<nbits, es>) {
-		posit<nbits, es, bt> r;
+POSIT_NATIVE_INLINE posit<nbits, es, bt> fmma(const posit<nbits, es, bt>& a, const posit<nbits, es, bt>& b,
+                                              const posit<nbits, es, bt>& c, const posit<nbits, es, bt>& d,
+                                              bool opIsAdd = true) {
+	using Posit = posit<nbits, es, bt>;
+	if constexpr (posit_word::supported<nbits, es>) {
 		const posit_word::word last = opIsAdd ? d.encoding() : posit_word::negate<nbits>(d.encoding());
-		return r.setbits(posit_word::fmma<nbits, es>(a.encoding(), b.encoding(), c.encoding(), last));
+		if constexpr (posit_native::fused<nbits, es>) return Posit().setbits(posit_native::fmma<nbits, es>(a.code(), b.code(), c.code(), posit_native::code(last)));
+		else return Posit().setbits(posit_word::fmma<nbits, es>(a.encoding(), b.encoding(), c.encoding(), last));
 	}
-	using namespace posit_fused;
-	constexpr std::size_t N = capacity<nbits, es, bt>();
-	constexpr std::int64_t F = posit<nbits, es, bt>::fbits;
-	if (a.isnar() || b.isnar() || c.isnar() || d.isnar()) { posit<nbits, es, bt> r; r.setnar(); return r; }
-	const term<N> ab = mul(from_posit<N>(a), from_posit<N>(b));
-	term<N> cd = mul(from_posit<N>(c), from_posit<N>(d));
-	if (!opIsAdd) cd.negative = !cd.negative;
-	return round<N, nbits, es, bt>(add(ab, cd, F, 0));
+	else return posit_fused::fmma_of_terms(a, b, c, d, opIsAdd);
 }
 
 }} // namespace sw::universal

@@ -655,7 +655,7 @@ public:
 	}
 	
 	// negation operator
-	constexpr posit operator-() const {
+	POSIT_NATIVE_INLINE constexpr posit operator-() const {
 		if constexpr (posit_word::supported<nbits, es>) {
 			posit negated(*this);
 			return negated.setbits(posit_word::negate<nbits>(encoding()));
@@ -911,12 +911,14 @@ public:
 	
 	// 1 / x, rounded once: the division path, which also gives NaR for 0 and NaR (#2070). The
 	// old bespoke reciprocal no longer compiled: it used helpers blockbinary had dropped.
-	posit reciprocal() const noexcept {
+	POSIT_NATIVE_INLINE posit reciprocal() const noexcept {
+		if constexpr (posit_native::supported<nbits, es>) return posit().setbits(posit_native::div<nbits, es>(posit_native::code(1) << (nbits - 2u), code()));   // 1 / x
 		if (iszero() || isnar()) { posit p; p.setnar(); return p; }
 		return posit(1) / *this;
 	}
 	// absolute value is simply the 2's complement when negative
-	posit abs() const noexcept {
+	POSIT_NATIVE_INLINE posit abs() const noexcept {
+		if constexpr (posit_word::supported<nbits, es>) return isneg() ? -*this : *this;
 		posit p(*this);
 		if (isneg()) p.setbits(twosComplement(_block));
 		return p;
@@ -939,8 +941,18 @@ public:
 	explicit operator long double() const noexcept { return to_native<long double>(); }
 
 	template<typename Integer>
-	Integer to_integer() const noexcept {
+	POSIT_NATIVE_INLINE Integer to_integer() const noexcept {
 		static_assert(std::is_integral_v<Integer> && sizeof(Integer) <= 8, "to_integer: an integer type of at most 64 bits");
+		if constexpr (posit_native::supported<nbits, es>) {
+			// a conversion of the processor, for what the integer can hold
+			constexpr double limit = 2.0 * static_cast<double>(std::uint64_t(1) << (std::numeric_limits<Integer>::digits - 1));
+			const double x = posit_native::to_double<nbits, es>(code());
+			if (x > (std::is_signed_v<Integer> ? -limit : -1.0) && x < limit) [[likely]] return static_cast<Integer>(x);
+		}
+		return truncate<Integer>();
+	}
+	template<typename Integer>
+	Integer truncate() const noexcept {
 		if (iszero()) return Integer(0);
 		if (isnar()) return integer_nar<Integer>();
 		using posit_limbs::limb_t;
@@ -1028,7 +1040,7 @@ public:
 
 	blockbinary<nbits, bt, BinaryNumberType::Signed> bits() const noexcept { return _block; }
 	constexpr unsigned long long encoding() const noexcept { return _block.to_ull(); }
-	constexpr posit_native::code code() const noexcept { return static_cast<posit_native::code>(_block.to_ull()); }   // nbits <= 32
+	POSIT_NATIVE_INLINE constexpr posit_native::code code() const noexcept { return static_cast<posit_native::code>(_block.to_ull()); }   // nbits <= 32
 
 	// Modifiers
 	constexpr void clear() noexcept { _block.clear(); }
@@ -1075,7 +1087,7 @@ public:
 		return setbits(block);
 	}
 	// Set the raw bits of the posit given an unsigned value starting from the lsb. Handy for enumerating a posit state space
-	constexpr posit<nbits, es, bt>& setbits(uint64_t value) {
+	POSIT_NATIVE_INLINE constexpr posit<nbits, es, bt>& setbits(uint64_t value) {
 		_block.setbits(value);
 		return *this;
 	}
@@ -1414,7 +1426,14 @@ private:
 	// convert_<>() (which is not constexpr because it relies on non-constexpr blockbinary
 	// operators), and through the limb encoder for nbits > 64.
 	template<typename Ty>
-	constexpr posit<nbits, es, bt>& convert_unsigned_integer(Ty rhs) noexcept {
+	POSIT_NATIVE_INLINE constexpr posit<nbits, es, bt>& convert_unsigned_integer(Ty rhs) noexcept {
+		if constexpr (posit_native::supported<nbits, es>) {
+			if (!std::is_constant_evaluated() && posit_native::is_double(rhs)) [[likely]] return setbits(posit_native::from_double<nbits, es>(static_cast<double>(rhs)));
+		}
+		return encode_unsigned_integer(rhs);
+	}
+	template<typename Ty>
+	constexpr posit<nbits, es, bt>& encode_unsigned_integer(Ty rhs) noexcept {
 		clear();
 		if (rhs == Ty(0)) return *this;
 
@@ -1430,7 +1449,14 @@ private:
 	}
 
 	template<typename Ty>
-	constexpr posit<nbits, es, bt>& convert_signed_integer(Ty rhs) noexcept {
+	POSIT_NATIVE_INLINE constexpr posit<nbits, es, bt>& convert_signed_integer(Ty rhs) noexcept {
+		if constexpr (posit_native::supported<nbits, es>) {
+			if (!std::is_constant_evaluated() && posit_native::is_double(rhs)) [[likely]] return setbits(posit_native::from_double<nbits, es>(static_cast<double>(rhs)));
+		}
+		return encode_signed_integer(rhs);
+	}
+	template<typename Ty>
+	constexpr posit<nbits, es, bt>& encode_signed_integer(Ty rhs) noexcept {
 		clear();
 		if (rhs == Ty(0)) return *this;
 
@@ -2881,13 +2907,12 @@ inline posit<nbits, es, bt> operator/(const posit<nbits, es, bt>& lhs, Value rhs
 
 // Magnitude of a posit (expensive as we are creating a new posit).
 template<unsigned nbits, unsigned es, typename bt> 
-posit<nbits, es, bt> abs(const posit<nbits, es, bt>& p) {
+POSIT_NATIVE_INLINE posit<nbits, es, bt> abs(const posit<nbits, es, bt>& p) {
 	return p.abs();
 }
 template<unsigned nbits, unsigned es, typename bt>
-posit<nbits, es, bt> fabs(const posit<nbits, es, bt>& v) {
-	posit<nbits, es, bt> p(v);
-	return p.abs();
+POSIT_NATIVE_INLINE posit<nbits, es, bt> fabs(const posit<nbits, es, bt>& v) {
+	return v.abs();
 }
 
 // Standard posit short-hand types

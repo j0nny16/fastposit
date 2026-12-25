@@ -23,7 +23,7 @@ inline constexpr bool blocks_fit_word = (std::endian::native == std::endian::lit
 
 /// the blocks as one integer, block 0 lowest. Requires blocks_fit_word<bt, n>
 template<typename bt, unsigned n>
-constexpr std::uint64_t load_blocks(const bt (&block)[n]) noexcept {
+[[gnu::always_inline]] constexpr std::uint64_t load_blocks(const bt (&block)[n]) noexcept {
 	static_assert(blocks_fit_word<bt, n>, "load_blocks: the blocks do not fit in a native integer");
 	constexpr unsigned bytes = static_cast<unsigned>(sizeof(bt)) * n;
 	std::uint64_t value{ 0 };
@@ -45,7 +45,7 @@ constexpr std::uint64_t load_blocks(const bt (&block)[n]) noexcept {
 
 /// set the blocks to the low bits of value, block 0 lowest. Requires blocks_fit_word<bt, n>
 template<typename bt, unsigned n>
-constexpr void store_blocks(bt (&block)[n], std::uint64_t value) noexcept {
+[[gnu::always_inline]] constexpr void store_blocks(bt (&block)[n], std::uint64_t value) noexcept {
 	static_assert(blocks_fit_word<bt, n>, "store_blocks: the blocks do not fit in a native integer");
 	constexpr unsigned bytes = static_cast<unsigned>(sizeof(bt)) * n;
 	if (std::is_constant_evaluated()) {

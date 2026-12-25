@@ -292,6 +292,18 @@ namespace sw { namespace universal { namespace posit_native {
 	template<unsigned nbits>
 	POSIT_NATIVE_INLINE code encoding_in(double t) noexcept { return low_bits(t) & mask<nbits>; }
 
+	// Whether all numbers off from a sum s of doubles by at most the unit roundoff times m round to one posit, and its encoding.
+	// False for a NaN
+	template<unsigned nbits, unsigned es>
+	POSIT_NATIVE_INLINE bool settled(double s, double m, code& result) noexcept {
+		const double e = m * (0x1p-53 * 1.0001);                            // the factor is for the roundings in m
+		const double addend = addend_of(rounding<nbits, es>.addend, s), t = s + addend, half = half_step(addend);
+		result = encoding_in<nbits>(t);
+		// The next number halfway between two posits is half a step less |s - (t - addend)| away from s where posits are evenly
+		// spaced. Below a power of two steps may be shorter, by a factor of up to 8: there the second condition is enough
+		return (std::fabs(s - (t - addend)) + e < half && 8.0 * e < half) || (e == 0.0 && t == t);
+	}
+
 	// a double rounded to a posit, NaR for infinities and NaN: for the results of arithmetic, which are neither
 	// subnormal nor above 2^969
 	template<unsigned nbits, unsigned es>
@@ -460,18 +472,29 @@ namespace sw { namespace universal { namespace posit_native {
 		return encoding_in<nbits>(t);
 	}
 
-	// a * b + c * d, rounded once, for configurations whose products are doubles
+	// a * b + c * d, rounded once
 	template<unsigned nbits, unsigned es>
 	POSIT_NATIVE_COLD code complete_fmma(code a, code b, code c, code d) noexcept {
-		const double p = value<nbits, es>(a) * value<nbits, es>(b), q = value<nbits, es>(c) * value<nbits, es>(d), s = p + q;
-		return encode<nbits, es>(jammed(s, sum_error(p, q, s)));
+		if constexpr (narrow<nbits, es>) {
+			const double p = value<nbits, es>(a) * value<nbits, es>(b), q = value<nbits, es>(c) * value<nbits, es>(d), s = p + q;
+			return encode<nbits, es>(jammed(s, sum_error(p, q, s)));
+		}
+		else return code(posit_word::fmma<nbits, es>(a, b, c, d));
 	}
 	template<unsigned nbits, unsigned es>
 	POSIT_NATIVE_INLINE code fmma(code a, code b, code c, code d) noexcept {
-		const double p = read<nbits, es>(a) * read<nbits, es>(b), q = read<nbits, es>(c) * read<nbits, es>(d);
-		const double t = fused_sum<nbits, es, 2u>(p, q);
-		if (t != t) [[unlikely]] return complete_fmma<nbits, es>(a, b, c, d);
-		return encoding_in<nbits>(t);
+		if constexpr (narrow<nbits, es>) {
+			const double p = read<nbits, es>(a) * read<nbits, es>(b), q = read<nbits, es>(c) * read<nbits, es>(d);
+			const double t = fused_sum<nbits, es, 2u>(p, q);
+			if (t != t) [[unlikely]] return complete_fmma<nbits, es>(a, b, c, d);
+			return encoding_in<nbits>(t);
+		}
+		else {      // the second product is rounded, and then the sum
+			const double q = read<nbits, es>(c) * read<nbits, es>(d), s = std::fma(read<nbits, es>(a), read<nbits, es>(b), q);
+			code r;
+			if (!settled<nbits, es>(s, std::fabs(s) + std::fabs(q), r)) [[unlikely]] return complete_fmma<nbits, es>(a, b, c, d);
+			return r;
+		}
 	}
 
 	/////////////////////////////////////////////////////////////////////////////////
@@ -487,6 +510,14 @@ namespace sw { namespace universal { namespace posit_native {
 			if (x != x) [[unlikely]] return complete_value<nbits, es>(a);
 		}
 		return x;
+	}
+
+	// whether an integer is a double for certain
+	template<typename Integer>
+	constexpr bool is_double(Integer n) noexcept {
+		if constexpr (sizeof(Integer) <= 4u) return true;
+		else if constexpr (std::is_signed_v<Integer>) return word(n) + (word(1) << 53) <= (word(1) << 54);
+		else return n <= (word(1) << 53);
 	}
 
 	// any double, rounded to nearest: NaR for infinities and NaN, never zero for a number that is not
