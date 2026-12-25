@@ -25,6 +25,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <memory>
 #include <type_traits>
 #include <vector>
 #include <universal/number/posit/batch.hpp>
@@ -239,24 +240,41 @@ namespace sw { namespace universal { namespace posit_approximate {
 	template<unsigned es, typename bt> inline constexpr bool adds_floats<posit<16u, es, bt>> = fits_single<posit<16u, es, bt>>;
 
 #if POSIT_BATCH_AVX2
-	static_assert(matmul_block == posit_batch::block_terms);
-
-	// the values of a line, and a line of rounded values, of which a whole vector is one store if there is room for it
+	// rows x columns numbers of a matrix as floats, to_step apart from row to row. Behind the last column it may write zeros, up to
+	// a whole vector
 	template<typename Posit>
-	POSIT_AVX2 inline void read_line(const Posit* from, std::size_t n, float* to) noexcept {
-		std::size_t k = 0;
-		for (; k + 8u <= n; k += 8u) _mm256_storeu_ps(to + k, floats_of<Posit::es>(encodings_at<16u>(from + k)));
-		if (k < n) _mm256_storeu_ps(to + k, floats_of<Posit::es>(encodings_at<16u>(last_elements<const Posit>(from + k, n - k).data())));
-	}
-	template<typename Posit>
-	POSIT_AVX2 inline void round_line(const float* from, std::size_t n, std::size_t room, Posit* to) noexcept {
-		for (std::size_t j = 0; j < n; j += 8u) {
-			const __m256i r = _mm256_and_si256(encodings_of<16u, Posit::es>(_mm256_loadu_ps(from + j)), _mm256_set1_epi32(0xFFFF));
-			const __m128i eight = _mm_packus_epi32(_mm256_castsi256_si128(r), _mm256_extracti128_si256(r, 1));
-			if (j + 8u <= room) _mm_storeu_si128(reinterpret_cast<__m128i*>(to + j), eight);
-			else { alignas(16) unsigned char part[16]; _mm_store_si128(reinterpret_cast<__m128i*>(part), eight); std::memcpy(static_cast<void*>(to + j), part, (n - j) * sizeof(Posit)); }
+	POSIT_AVX2 void read_matrix(const matrix_view<Posit>& from, std::size_t rows, std::size_t columns, float* to, std::size_t to_step) noexcept {
+		const auto read_eight = [](const Posit* p, float* eight) POSIT_AVX2_STEP { _mm256_storeu_ps(eight, floats_of<Posit::es>(encodings_at<16u>(p))); };
+		if (from.column_step == 1 && columns >= 8u) {
+			for (std::size_t i = 0; i < rows; ++i) {
+				for (std::size_t j = 0; j + 8u < columns; j += 8u) read_eight(&from(i, j), to + i * to_step + j);
+				read_eight(&from(i, columns - 8u), to + i * to_step + columns - 8u);
+			}
+			return;
+		}
+		for (std::size_t j = 0; j < columns; j += 8u) for (std::size_t i = 0; i < rows; i += 8u) {  // up to eight rows and columns
+			const std::size_t height = std::min<std::size_t>(rows - i, 8u), width = std::min<std::size_t>(columns - j, 8u);
+			Posit block[64] = {};
+			if (from.row_step == 1 && height == 8u && width == 8u) {
+				const void* lines[8];
+				for (std::size_t k = 0; k < 8u; ++k) lines[k] = &from(i, j + k);
+				posit_batch::transpose_eight<16u>(lines, block, 8);
+			}
+			else for (std::size_t r = 0; r < height; ++r) for (std::size_t k = 0; k < width; ++k) block[8u * r + k] = from(i + r, j + k);
+			for (std::size_t r = 0; r < height; ++r) read_eight(block + 8u * r, to + (i + r) * to_step + j);
 		}
 	}
+
+	// n floats as posits. Writes whole vectors as long as there is room for them
+	template<typename Posit>
+	POSIT_AVX2 void round_line(const float* from, std::size_t n, std::size_t room, Posit* to) noexcept {
+		for (std::size_t j = 0; j < n; j += 8u) {
+			const __m256i eight = encodings_of<16u, Posit::es>(_mm256_loadu_ps(from + j));
+			if (j + 8u <= room) store_encodings<16u>(to + j, eight);
+			else { Posit part[8]; store_encodings<16u>(part, eight); std::copy_n(part, n - j, to + j); }
+		}
+	}
+
 	// n numbers, a multiple of 8: a number less itself is zero, or NaN
 	POSIT_AVX2 inline bool all_finite(const float* x, std::size_t n) noexcept {
 		__m256 rest = _mm256_setzero_ps();
@@ -264,46 +282,52 @@ namespace sw { namespace universal { namespace posit_approximate {
 		return _mm256_movemask_ps(_mm256_cmp_ps(rest, rest, _CMP_UNORD_Q)) == 0;
 	}
 
+	inline constexpr std::size_t panel = 16;                          // columns of a product that are computed at a time
+
+	// sums(i, j) = before(i, j) + the sum over k < K of x(i, k) y(k, j) for R rows and a panel of columns, whose terms are side by side in y
+	template<std::size_t R>
+	POSIT_AVX2 void add_products(std::size_t K, const float* x, std::size_t x_step, const float* y, const float* before, std::size_t before_step, float* sums, std::size_t sums_step) noexcept {
+		__m256 s[R][2];
+		posit_batch::unroll<R>([&](auto i) POSIT_AVX2_STEP { s[i][0] = s[i][1] = _mm256_setzero_ps(); });
+		for (std::size_t k = 0; k < K; ++k) {
+			const __m256 y0 = _mm256_loadu_ps(y + panel * k), y1 = _mm256_loadu_ps(y + panel * k + 8u);
+			posit_batch::unroll<R>([&](auto i) POSIT_AVX2_STEP {
+				const __m256 v = _mm256_broadcast_ss(x + i * x_step + k);
+				s[i][0] = _mm256_fmadd_ps(v, y0, s[i][0]);
+				s[i][1] = _mm256_fmadd_ps(v, y1, s[i][1]);
+			});
+		}
+		posit_batch::unroll<R>([&](auto i) POSIT_AVX2_STEP {
+			_mm256_storeu_ps(sums + i * sums_step, _mm256_add_ps(_mm256_loadu_ps(before + i * before_step), s[i][0]));
+			_mm256_storeu_ps(sums + i * sums_step + 8u, _mm256_add_ps(_mm256_loadu_ps(before + i * before_step + 8u), s[i][1]));
+		});
+	}
+
 	template<typename Posit>
 	void matmul_vectors(std::size_t rows, std::size_t columns, std::size_t K, const matrix_view<Posit>& a, const matrix_view<Posit>& b, const Posit* c, Posit* out, std::size_t out_step) {
-		using L = posit_batch::single_lanes;
-		constexpr std::size_t width = posit_batch::panel_width<float>, block_rows = 16 * posit_batch::kernel_rows;
-		const std::size_t panels = (columns + width - 1) / width, stride = panels * width, height = std::min(rows, block_rows);
-
-		// b as panels of columns, term by term
-		posit_batch::buffer<float> packed(stride * K), start(stride);
-		std::vector<std::ptrdiff_t> b_row(columns), b_column(K), a_row(height), a_column(K);
-		std::vector<double> unused(stride);
-		for (std::size_t j = 0; j < columns; ++j) b_row[j] = std::ptrdiff_t(j) * b.column_step;
-		for (std::size_t k = 0; k < K; ++k) b_column[k] = std::ptrdiff_t(k) * b.row_step;
-		for (std::size_t p = 0; p < panels; ++p) posit_batch::pack<L>(b.data, b_row.data() + p * width, std::min(columns - p * width, width), b_column.data(), K, packed.data() + p * width * K, unused.data());
+		static constexpr decltype(&add_products<1>) kernels[] = { add_products<1>, add_products<2>, add_products<3>, add_products<4>, add_products<5>, add_products<6> };
+		const std::size_t panels = (columns + panel - 1u) / panel, stride = panels * panel, height = std::min<std::size_t>(rows, 96u), x_step = (K + 7u) / 8u * 8u;
+		const std::unique_ptr<float[]> memory(new float[stride * K + stride + height * (stride + x_step)]);
+		float* const y = memory.get(), * const start = y + stride * K, * const sums = start + stride, * const x = sums + height * stride;
 		for (std::size_t j = 0; j < stride; ++j) start[j] = (c != nullptr && j < columns) ? float(c[j]) : 0.0f;
+		if (stride > columns) std::fill_n(y + (panels - 1u) * panel * K, panel * K, 0.0f);
+		for (std::size_t p = 0; p < panels; ++p) read_matrix(matrix_view<Posit>{ &b(0, p * panel), b.row_step, b.column_step }, K, std::min(columns - p * panel, panel), y + p * panel * K, panel);
 
-		// a in blocks of rows, read along the direction in which it is stored
-		const bool by_columns = a.row_step == 1 && a.column_step != 1;
-		for (std::size_t i = 0; i < height; ++i) a_row[i] = std::ptrdiff_t(by_columns ? i : i * K);
-		for (std::size_t k = 0; k < K; ++k) a_column[k] = std::ptrdiff_t(by_columns ? k * height : k);
-		posit_batch::buffer<float> x(height * K + 8u), sums(height * stride);          // reading a line writes whole vectors
-		std::vector<Posit> line(by_columns || a.column_step == 1 ? 0u : K);
-		for (std::size_t first = 0; first < rows; first += block_rows) {
-			const std::size_t here = std::min(rows - first, block_rows);
-			const Posit* const from = a.data + std::ptrdiff_t(first) * a.row_step;
-			if (a.column_step == 1 && a.row_step == std::ptrdiff_t(K)) read_line(from, here * K, x.data());
-			else if (by_columns) for (std::size_t k = 0; k < K; ++k) read_line(from + std::ptrdiff_t(k) * a.column_step, here, x.data() + k * height);
-			else for (std::size_t i = 0; i < here; ++i) {
-				const Posit* row = from + std::ptrdiff_t(i) * a.row_step;
-				if (a.column_step != 1) { for (std::size_t k = 0; k < K; ++k) line[k] = row[std::ptrdiff_t(k) * a.column_step]; row = line.data(); }
-				read_line(row, K, x.data() + i * K);
-			}
-			for (std::size_t i = 0; i < here; ++i) std::memcpy(sums.data() + i * stride, start.data(), stride * sizeof(float));
-			for (std::size_t k = 0; k < K; k += matmul_block) {
-				for (std::size_t p = 0; p < panels; ++p) {
-					posit_batch::multiply_panel<L>(here, std::min(K - k, matmul_block), x.data(), a_row.data(), a_column.data() + k, packed.data() + (p * K + k) * width, sums.data() + p * width, stride);
+		for (std::size_t first = 0; first < rows; first += height) {
+			const std::size_t here = std::min(rows - first, height);
+			read_matrix(matrix_view<Posit>{ &a(first, 0), a.row_step, a.column_step }, here, K, x, x_step);
+			for (std::size_t k = 0; k == 0u || k < K; k += matmul_block) for (std::size_t p = 0; p < panels; ++p) {
+				const float* const before = (k == 0u ? start : sums) + p * panel;
+				const std::size_t before_step = k == 0u ? 0u : stride;
+				for (std::size_t i = 0, R = 0; i < here; i += R) {
+					const std::size_t left = here - i;
+					R = left >= 12u ? 6u : left > 6u ? (left + 1u) / 2u : left;       // no single row after full kernels
+					kernels[R - 1u](std::min(K - k, matmul_block), x + i * x_step + k, x_step, y + (p * K + k) * panel, before + i * before_step, before_step, sums + i * stride + p * panel, stride);
 				}
 			}
 			// the end of a line may reach into the next one, which comes after it
-			for (std::size_t i = 0; i < here; ++i) round_line(sums.data() + i * stride, columns, out_step == columns ? (rows - first - i) * columns : columns, out + (first + i) * out_step);
-			if (all_finite(sums.data(), here * stride)) continue;
+			for (std::size_t i = 0; i < here; ++i) round_line(sums + i * stride, columns, out_step == columns ? (rows - first - i) * columns : columns, out + (first + i) * out_step);
+			if (all_finite(sums, here * stride)) continue;
 			// a NaR, but zero times NaR is zero in a quire, or numbers too large for floats
 			for (std::size_t i = 0; i < here; ++i) for (std::size_t j = 0; j < columns; ++j) {
 				if (!std::isfinite(sums[i * stride + j])) out[(first + i) * out_step + j] = exact_entry(a, b, c, first + i, j, K);

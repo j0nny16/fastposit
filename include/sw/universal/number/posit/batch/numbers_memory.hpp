@@ -22,7 +22,7 @@
 #include <type_traits>
 #include <universal/number/posit/posit.hpp>
 #include <universal/number/posit/batch/numbers.hpp>
-#include <universal/number/posit/batch/elementwise.hpp>
+#include <universal/number/posit/batch/vector_codec.hpp>
 
 namespace sw { namespace universal { namespace posit_approximate {
 
@@ -151,18 +151,26 @@ namespace sw { namespace universal { namespace posit_approximate {
 	}
 	template<typename T>
 	POSIT_AVX2_INLINE void load(numbers<vector_lanes<double>>& x, const T* p) noexcept {
-		if constexpr (posit_batch::converting::native<T>) {
-			const posit_batch::eight_doubles d = posit_batch::converting::element<T>::load(p);
-			x.part[0] = d.lo; x.part[1] = d.hi;
-		}
-		else if constexpr (T::nbits <= 16u) {
-			const __m256 f = floats_of<T::es>(encodings_at<T::nbits>(p));
-			x.part[0] = _mm256_cvtps_pd(_mm256_castps256_ps128(f)); x.part[1] = _mm256_cvtps_pd(_mm256_extractf128_ps(f, 1));
-		}
+		const auto widen = [&](__m256 f) POSIT_AVX2_STEP { x.part[0] = _mm256_cvtps_pd(_mm256_castps256_ps128(f)); x.part[1] = _mm256_cvtps_pd(_mm256_extractf128_ps(f, 1)); };
+		if constexpr (std::is_same_v<T, double>) { x.part[0] = _mm256_loadu_pd(p); x.part[1] = _mm256_loadu_pd(p + 4); }
+		else if constexpr (std::is_same_v<T, float>) widen(_mm256_loadu_ps(p));
+		else if constexpr (T::nbits <= 16u) widen(floats_of<T::es>(encodings_at<T::nbits>(p)));
 		else {
 			__m256d lo, hi;
 			doubles_of<T::es>(encodings_at<T::nbits>(p), lo, hi);
 			x.part[0] = lo; x.part[1] = hi;
+		}
+	}
+
+	// eight encodings from the lowest bits of the lanes to memory
+	template<unsigned nbits>
+	POSIT_AVX2_INLINE void store_encodings(void* p, __m256i r) noexcept {
+		if constexpr (nbits == 32u) _mm256_storeu_si256(static_cast<__m256i*>(p), r);
+		else {
+			r = _mm256_and_si256(r, _mm256_set1_epi32(int(posit_word::mask<nbits>)));
+			const __m128i half = _mm_packus_epi32(_mm256_castsi256_si128(r), _mm256_extracti128_si256(r, 1));
+			if constexpr (nbits == 16u) _mm_storeu_si128(static_cast<__m128i*>(p), half);
+			else _mm_storel_epi64(static_cast<__m128i*>(p), _mm_packus_epi16(half, half));
 		}
 	}
 
@@ -180,17 +188,9 @@ namespace sw { namespace universal { namespace posit_approximate {
 	}
 	template<typename T>
 	POSIT_AVX2_INLINE void store(T* p, const numbers<vector_lanes<double>>& x) noexcept {
-		if constexpr (posit_batch::converting::native<T>) posit_batch::converting::element<T>::store(p, { x.part[0], x.part[1] });
-		else {
-			const __m256i r = encodings_of<T::nbits, T::es>(x.part[0], x.part[1]);
-			if constexpr (T::nbits == 32u) _mm256_storeu_si256(reinterpret_cast<__m256i*>(p), r);
-			else {
-				const __m256i cut = _mm256_and_si256(r, _mm256_set1_epi32(int(posit_word::mask<T::nbits>)));
-				const __m128i half = _mm_packus_epi32(_mm256_castsi256_si128(cut), _mm256_extracti128_si256(cut, 1));
-				if constexpr (T::nbits == 16u) _mm_storeu_si128(reinterpret_cast<__m128i*>(p), half);
-				else _mm_storel_epi64(reinterpret_cast<__m128i*>(p), _mm_packus_epi16(half, half));
-			}
-		}
+		if constexpr (std::is_same_v<T, double>) { _mm256_storeu_pd(p, x.part[0]); _mm256_storeu_pd(p + 4, x.part[1]); }
+		else if constexpr (std::is_same_v<T, float>) { _mm_storeu_ps(p, _mm256_cvtpd_ps(x.part[0])); _mm_storeu_ps(p + 4, _mm256_cvtpd_ps(x.part[1])); }
+		else store_encodings<T::nbits>(p, encodings_of<T::nbits, T::es>(x.part[0], x.part[1]));
 	}
 	// arrays that are only read
 	template<typename T> POSIT_AVX2_INLINE void store(const T*, const numbers<vector_lanes<float>>&) noexcept {}
