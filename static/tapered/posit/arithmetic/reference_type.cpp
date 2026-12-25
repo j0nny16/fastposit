@@ -130,7 +130,7 @@ int VerifyAgainstDoubleReference(int trials, bool reportTestCases) {
 		a.setbits(rng.next());
 		b.setbits(rng.next());
 		for (int opcode : { OPCODE_ADD, OPCODE_SUB, OPCODE_MUL, OPCODE_DIV }) {
-			Posit c, exact, viaDouble;
+			Posit c(0), exact(0), viaDouble(0);
 			double dc{ 0 };
 			executeBinary<Posit, exact_reference>(opcode, double(a), double(b), dc, a, b, c, exact);
 			executeBinary<Posit, double>(opcode, double(a), double(b), dc, a, b, c, viaDouble);
