@@ -14,7 +14,7 @@
 //   more bits      A kernel approximates the function value and knows how far off it can be. When both ends of that
 //                  interval round to the same posit, so does the function value: rounding is monotonic. Up to 16 bits a
 //                  kernel with 24 correct bits leaves less than one argument in a thousand open, and beyond one with 40
-//                  bits. A kernel with 46 bits comes next, and evaluate.hpp for the rest, about one in 2^17, and for
+//                  bits. A kernel with 46 bits comes next, and evaluate.hpp for the rest, about one in 2^18, and for
 //                  everything special.
 //
 // So no result depends on how good a kernel is on average, only on its bound. The kernels are in kernels.hpp, once for
@@ -42,8 +42,14 @@ namespace sw { namespace universal { namespace posit_functions {
 		floor, ceil, trunc, round   // exact, for arrays
 	};
 
-	// how close a kernel comes to a function value: within 2^-correct_bits of it, relative. Single is for floats, whose
-	// kernels are in batch/functions.hpp only
+	// How close a kernel comes to a function value: within 2^-correct_bits of it, relative. Single is for floats, whose
+	// kernels are in batch/functions.hpp only.
+	//
+	// These bounds are measured. Against long double, the largest error for any argument of posit<32, 2> is 2^-40.63 with
+	// the quick kernels and 2^-47.75 with the fine ones, and for any two of posit<16, 1> or <16, 2> 2^-24.81 with the coarse
+	// ones. Ten million arguments for each function, with up to 30 significant bits, over all magnitudes and close to where
+	// a kernel is at its worst, gave nothing larger, with gcc and clang, with and without fused products. So an error could
+	// be half as large again without a wrong result
 	enum class precision { single, coarse, quick, fine };
 	template<precision level> inline constexpr int correct_bits = (level == precision::coarse) ? 24 : (level == precision::quick) ? 40 : 46;
 	template<int bits> inline constexpr double tolerance = 1.0 / double(word(1) << bits);
@@ -127,13 +133,14 @@ namespace sw { namespace universal { namespace posit_functions {
 		POSIT_NATIVE_INLINE static double number(word b) noexcept { return std::bit_cast<double>(b); }
 
 		POSIT_NATIVE_INLINE static V set(double c) noexcept { return c; }
-#if defined(__FMA__) || defined(__ARM_FEATURE_FMA)
-		POSIT_NATIVE_INLINE static V fma(V a, V b, V c) noexcept { return std::fma(a, b, c); }
-		POSIT_NATIVE_INLINE static V fnma(V a, V b, V c) noexcept { return std::fma(-a, b, c); }
-#else
-		POSIT_NATIVE_INLINE static V fma(V a, V b, V c) noexcept { return a * b + c; }
-		POSIT_NATIVE_INLINE static V fnma(V a, V b, V c) noexcept { return c - a * b; }
-#endif
+		POSIT_NATIVE_INLINE static V fma(V a, V b, V c) noexcept {
+			if constexpr (posit_native::fused_multiply_add) return std::fma(a, b, c);
+			else return a * b + c;
+		}
+		POSIT_NATIVE_INLINE static V fnma(V a, V b, V c) noexcept {
+			if constexpr (posit_native::fused_multiply_add) return std::fma(-a, b, c);
+			else return c - a * b;
+		}
 		POSIT_NATIVE_INLINE static V sqrt(V a) noexcept { return posit_native::root(a); }
 		POSIT_NATIVE_INLINE static V abs(V a) noexcept { return std::fabs(a); }
 		POSIT_NATIVE_INLINE static V min(V a, V b) noexcept { return (a < b) ? a : b; }
