@@ -25,12 +25,15 @@
 // of squares over all rows and columns tell how long a block may be: 256 terms for normally distributed values,
 // and 32 at the least. The sums of the blocks are added in two halves of 16 bits, unless 32 bits hold them, too.
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <type_traits>
+#include <utility>
 #include <vector>
 #include <universal/number/posit/batch/operands.hpp>
 #if POSIT_BATCH_AVX2
@@ -112,28 +115,50 @@ namespace sw { namespace universal { namespace posit_batch {
 
 		/// 32 encodings of magnitudes up to the largest one of the range: those of the bytes 0-7 and 16-23, and the others
 		POSIT_AVX2_INLINE void integers(__m256i codes, __m256i& first, __m256i& second) const noexcept {
-			__m256i m = _mm256_abs_epi8(codes), low, high;
+			__m256i low, high;
+			magnitudes(groups_, first_high, _mm256_abs_epi8(codes), low, high);
+			first  = _mm256_sign_epi16(_mm256_unpacklo_epi8(low, high), _mm256_unpacklo_epi8(codes, codes));
+			second = _mm256_sign_epi16(_mm256_unpackhi_epi8(low, high), _mm256_unpackhi_epi8(codes, codes));
+		}
+		/// The lower and the upper bytes of the integers of magnitudes m. All are in the first groups of 16 encodings, and those
+		/// below the group first_upper have no more than 8 bits
+		POSIT_AVX2_INLINE void magnitudes(int groups, int first_upper, __m256i m, __m256i& low, __m256i& high) const noexcept {
 			if constexpr (es == 0u) {
 				low = m; high = _mm256_setzero_si256();
 				m = _mm256_sub_epi8(m, _mm256_set1_epi8(16 * (first_group - 1)));
 			}
 			else {
-				low = _mm256_shuffle_epi8(group(low_[0]), m); high = _mm256_shuffle_epi8(group(high_[0]), m);
+				low = _mm256_shuffle_epi8(group(low_[0]), m);
+				high = first_upper == 0 ? _mm256_shuffle_epi8(group(high_[0]), m) : _mm256_setzero_si256();
 			}
-			for (int g = es == 0u ? first_group : 1; g < groups_; ++g) {
+			// in this order, with the tables from memory: compilers would like to keep more of them than there are registers
+			const auto in_order = [](auto& x) POSIT_AVX2_STEP {
+				if constexpr (es == 0u) (void)x;                    // four at most
+				else if constexpr (sizeof(x) == 32u) __asm__("" : "+x"(x));
+				else __asm__("" : "+r"(x));
+			};
+			const std::uint8_t (*low_table)[16] = low_, (*high_table)[16] = high_;
+			in_order(low_table);
+			in_order(high_table);
+			for (int g = es == 0u ? first_group : 1; g < groups; ++g) {
 				m = _mm256_sub_epi8(m, _mm256_set1_epi8(16));       // negative, which finds a zero, if the group is above
-				low  = _mm256_xor_si256(low,  _mm256_shuffle_epi8(group(low_[g]), m));
-				high = _mm256_xor_si256(high, _mm256_shuffle_epi8(group(high_[g]), m));
+				in_order(m);
+				low = _mm256_xor_si256(low, _mm256_shuffle_epi8(group(low_table[g]), m));
+				in_order(low);
+				if (g < first_upper) continue;
+				high = _mm256_xor_si256(high, _mm256_shuffle_epi8(group(high_table[g]), m));
+				in_order(high);
 			}
-			first  = _mm256_sign_epi16(_mm256_unpacklo_epi8(low, high), _mm256_unpacklo_epi8(codes, codes));
-			second = _mm256_sign_epi16(_mm256_unpackhi_epi8(low, high), _mm256_unpackhi_epi8(codes, codes));
 		}
+		/// first_upper for any step
+		static constexpr int first_high = es == 0u ? 7 : es == 1u ? 1 : 0;
 
 		/// whether there are values that are no multiples of the step, and which of 32 encodings may be such
 		bool leaves_rests() const noexcept { return exact_ > 0; }
-		POSIT_AVX2_INLINE unsigned with_rests(__m256i codes) const noexcept {
+		POSIT_AVX2_INLINE unsigned with_rests(__m256i codes) const noexcept { return ~unsigned(_mm256_movemask_epi8(without_rests(codes))); }
+		POSIT_AVX2_INLINE __m256i without_rests(__m256i codes) const noexcept {
 			const __m256i below = _mm256_sub_epi8(_mm256_abs_epi8(codes), _mm256_set1_epi8(1));     // a zero is the largest number
-			return unsigned(_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_min_epu8(below, _mm256_set1_epi8(char(exact_ - 2))), below)));
+			return _mm256_cmpeq_epi8(_mm256_max_epu8(below, _mm256_set1_epi8(char(std::max(exact_, 1) - 1))), below);
 		}
 		/// what the integer lacks, exactly
 		double rest_of(double value) const noexcept { return value - step_ * double(_mm_cvtsd_si32(_mm_set_sd(value * inverse_))); }
@@ -147,8 +172,29 @@ namespace sw { namespace universal { namespace posit_batch {
 		alignas(16) std::uint8_t low_[8][16], high_[8][16];
 		int exponent_;
 		double step_, inverse_;
-		int groups_;       // of 16 magnitudes that occur
+		int groups_;       // of 16 magnitudes that may occur
 		int exact_;        // all magnitudes from this one on are multiples of the step; 0 if all are
+	};
+
+	/// The table for values up to that of an encoding, whatever the smallest one is: one of a few, which are made at the first use
+	template<unsigned es>
+	class integer_tables {
+		static constexpr int first = -(6 << es), count = es == 0u ? 1 : (6 << es) + 1 - integer_bits - first + 1;      // exponents
+	public:
+		static const integer_table<es>& up_to(unsigned largest) noexcept {
+			static const integer_tables all{ std::make_index_sequence<std::size_t(count)>() };
+			if constexpr (es == 0u) return all.tables_[0];           // whose place does not wait for the largest value
+			else return *all.by_largest_[largest];
+		}
+	private:
+		// every table is one for the largest value that has this step
+		template<std::size_t... i>
+		explicit integer_tables(std::index_sequence<i...>) noexcept
+			: tables_{ integer_table<es>({ power_of_two(first + int(i) + integer_bits) * 0.999, power_of_two(first) }, first + int(i))... } {
+			for (unsigned m = 0; m < 128u; ++m) by_largest_[m] = &tables_[m == 0u ? 0u : std::size_t(step_of<es>({ double(float_table<es>.value[128u + m]), power_of_two(first) }) - first)];
+		}
+		std::array<integer_table<es>, std::size_t(count)> tables_;
+		const integer_table<es>* by_largest_[128];
 	};
 
 	/// a term whose value is no multiple of the step, and what the integer lacks

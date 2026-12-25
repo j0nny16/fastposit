@@ -7,13 +7,14 @@
 //
 // batch.cpp compares random products of matrices with a quire. Here are the cases that random operands miss: products
 // without terms, rows or columns, a NaR and a zero in every place, sums that are a tie or nearly one, sums at the bound
-// where integers overflow, other orders in memory, and the error bounds themselves
+// where integers overflow, single sums of any length, other orders in memory, and the error bounds themselves
 #include <universal/utility/directives.hpp>
 // the reference is the quire: a NaR has to come out as a NaR, not as an exception
 #define POSIT_THROW_ARITHMETIC_EXCEPTION 0
 #include <universal/number/posit/posit.hpp>
 #include <universal/number/posit/batch.hpp>
 #include <universal/verification/test_suite.hpp>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -297,6 +298,81 @@ namespace {
 		return nrOfFailedTests;
 	}
 
+	/// Single sums of neighbors in memory, of lengths around those where the code changes. The largest encoding, which gives integers
+	/// their step, takes all values; the others are of its size, or a few or all of them are any smaller ones. Every third sum is a
+	/// tie or next to one, and every fourth has a NaR somewhere, half of them times zero. Every fifth has values for which an
+	/// integer is off by half a step, all in one direction and next to a tie, or the largest integers only
+	template<typename Posit>
+	int VerifyLongSums(bool reportTestCases, unsigned nrOfRounds) {
+		std::mt19937_64 generator(9);
+		int nrOfFailedTests = 0;
+		constexpr std::uint64_t most = (std::uint64_t(1) << (Posit::nbits - 1)) - 1;      // maxpos
+		Posit nar;
+		nar.setnar();
+		std::size_t settled = 0, sums = 0;
+		(void)settled; (void)sums;
+		for (std::size_t K : { 31, 32, 33, 47, 48, 49, 63, 64, 65, 80, 95, 96, 97, 127, 128, 129, 159, 160, 161, 200, 255, 256, 257, 288, 511, 512, 513, 1000, 2047, 2048, 2049, 2081, 4097 }) {
+			for (unsigned round = 0; round < (K > 600 ? nrOfRounds / 8 : nrOfRounds); ++round) {
+				const auto values = [&](std::uint64_t largest) {
+					std::vector<Posit> x(K);
+					const std::uint64_t spread = generator() % 4 == 0 ? largest : 1 + largest / 3;
+					for (Posit& p : x) { p.setbits(largest - generator() % spread); if (generator() % 2 != 0) p = -p; }
+					for (std::size_t small = generator() % 3; small > 0; --small) x[generator() % K].setbits(generator() % (largest + 1));
+					x[generator() % K].setbits(largest);
+					return x;
+				};
+				std::vector<Posit> x = values(1 + (Posit::nbits == 8 ? round : generator()) % most), y = values(1 + generator() % most);
+				if (round % 3 == 0) {                                            // terms that cancel, and p + half of the next step
+					for (std::size_t k = 0; k + 1 < K; k += 2) { x[k + 1] = -x[k]; y[k + 1] = y[k]; }
+					Posit p, next;
+					p.setbits(1 + generator() % (most - 1));
+					next = p;
+					++next;
+					x[0] = p; x[1] = Posit(0.5 * (double(next) - double(p))); y[0] = y[1] = 1;
+					if (K % 2 != 0) { x[K - 1] = round % 2 != 0 ? Posit(0) : Posit(SpecificValue::minpos); y[K - 1] = 1; }
+					if (round % 4 >= 2) for (Posit& u : x) u = -u;
+					Shuffle(x, y, generator);
+				}
+				if (round % 5 == 4) {
+					for (std::size_t k = 0; k < K; ++k) x[k] = y[k] = Posit(round % 2 != 0 ? 1.94 : 0.0);
+					const Posit p = Posit(double(1 + generator() % 31) / 16.0) * Posit(std::ldexp(1.0, int(generator() % 11)));
+					if (round % 2 == 0) {                                        // p + half of the next step - d steps of the integers + r halves of one
+						Posit next(p);
+						++next;
+						const double step = std::ldexp(1.0, std::ilogb(double(p)) - 12);
+						const std::size_t r = K > 40 ? generator() % std::min<std::size_t>(K - 40, 64) : 0;
+						x[0] = p; x[1] = Posit(0.5 * (double(next) - double(p))); x[2] = Posit(-step * double(generator() % (r / 2 + 2)));
+						for (std::size_t k = 0; k < r; ++k) x[K - 1 - k] = Posit(0.5 * step);      // not among the first 32, which are a sample
+						for (Posit& v : y) v = 1;
+					}
+				}
+				if (round % 4 == 1) {
+					const std::size_t k = generator() % K;
+					(round % 8 == 1 ? x : y)[k] = nar;
+					if (round % 16 >= 8) (round % 8 == 1 ? y : x)[k] = 0;
+				}
+				const Posit product = InQuire(K, [&](std::size_t k) { return x[k]; }, [&](std::size_t k) { return y[k]; }, Posit(0));
+				const Posit sum = InQuire(K, [&](std::size_t k) { return x[k]; }, [&](std::size_t) { return Posit(1); }, Posit(0));
+				nrOfFailedTests += Report("long sum, fdp", posit_batch::fdp(K, x.data(), y.data()), product, reportTestCases);
+				nrOfFailedTests += Report("long sum, fused_sum", posit_batch::fused_sum(K, x.data()), sum, reportTestCases);
+#if POSIT_BATCH_AVX2
+				if constexpr (Posit::nbits == 8 && Posit::es <= 2) {             // the integers alone, for any length that they can
+					if (K < 32 || !posit_batch::available()) continue;
+					Posit r;
+					posit_sums::code e = 0;
+					if (posit_batch::sum_integers<true>(K, x.data(), y.data(), e)) { ++settled; r.setbits(e); nrOfFailedTests += Report("long sum, integers", r, product, reportTestCases); }
+					if (posit_batch::sum_integers<false>(K, x.data(), x.data(), e)) { ++settled; r.setbits(e); nrOfFailedTests += Report("long sum, integers without products", r, sum, reportTestCases); }
+					sums += 2;
+				}
+#endif
+			}
+		}
+#if POSIT_BATCH_AVX2
+		if (settled < sums / 4) ++nrOfFailedTests;       // the test says nothing
+#endif
+		return nrOfFailedTests;
+	}
+
 #if POSIT_BATCH_AVX2
 	// x + y rounded to odd: a later rounding to a posit is that of the exact sum
 	double OddSum(double x, double y) {
@@ -391,6 +467,7 @@ namespace {
 		nrOfFailedTestCases += ReportTestResult(VerifyTies<Posit>(reportTestCases, nrOfRandoms), tag, "ties");
 		nrOfFailedTestCases += ReportTestResult(VerifyCancellation<Posit>(reportTestCases, nrOfRandoms / 2), tag, "cancellation");
 		nrOfFailedTestCases += ReportTestResult(VerifyLargeSums<Posit>(reportTestCases, mostTerms), tag, "large sums");
+		nrOfFailedTestCases += ReportTestResult(VerifyLongSums<Posit>(reportTestCases, nrOfRandoms / 10), tag, "long sums");
 		nrOfFailedTestCases += ReportTestResult(VerifyRandomProducts<Posit>(reportTestCases, nrOfRounds), tag, "random products");
 #if POSIT_BATCH_AVX2
 		constexpr unsigned nbits = Posit::nbits, es = Posit::es;
