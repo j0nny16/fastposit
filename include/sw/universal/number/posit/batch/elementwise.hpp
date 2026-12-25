@@ -291,7 +291,7 @@ namespace sw { namespace universal { namespace posit_batch {
 				padded() noexcept : result{} { std::memcpy(result, posit_native::results<op, 8u, es>(), pairs); }
 			};
 			static const padded copy;
-			return copy.result;
+			return posit_native::hidden(copy.result);
 		}
 	}
 	template<unsigned es>
@@ -301,7 +301,7 @@ namespace sw { namespace universal { namespace posit_batch {
 			roots() noexcept : result{} { for (posit_native::code c = 0; c < 256u; ++c) result[c] = static_cast<std::uint8_t>(posit_native::sqrt<8u, es>(c)); }
 		};
 		static const roots table;
-		return table.result;
+		return posit_native::hidden(table.result);
 	}
 	/// r[i] = a[i] op b[i]; an operand may be one value for all elements, but not both
 	template<posit_native::operation op, unsigned es, typename Posit, typename A, typename B>
@@ -460,6 +460,7 @@ namespace sw { namespace universal { namespace posit_batch {
 		template<typename From, typename To>
 		POSIT_AVX2 inline void loop(std::size_t n, const From* a, To* r) noexcept {
 			constexpr bool floats = element<From>::float_values && element<To>::from_floats;
+			if (n == 0u) return;                                             // the pointers may be null, which memcpy does not take
 			if (n < 8u) {
 				alignas(32) unsigned char from[8u * sizeof(From)] = {}, to[8u * sizeof(To)];
 				std::memcpy(from, static_cast<const void*>(a), n * sizeof(From));
