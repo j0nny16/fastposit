@@ -231,8 +231,17 @@ namespace sw { namespace universal { namespace posit_functions {
 		return r.setbits(results<Posit, General>()[x.code()]);
 	}
 
-	/// f(x), or f of two numbers. General is a function object that computes f for any argument, NaR included, and has no
-	/// members
+	// In what follows General is a function object without members that computes the function for any argument, NaR
+	// included. It gives all results where the processor's numbers do not serve
+
+	/// general(x), or its place in a table
+	template<typename Posit, typename General>
+	POSIT_NATIVE_INLINE Posit remembered(Posit x, General general) {
+		if constexpr (posit_native::supported<Posit::nbits, Posit::es> && tables<Posit::nbits>) return tabulated(x, general);
+		else return general(x);
+	}
+
+	/// f(x), or f of two numbers
 	template<function f, typename Posit, typename General>
 	POSIT_NATIVE_INLINE Posit evaluate(Posit x, General general) {
 		if constexpr (!posit_native::supported<Posit::nbits, Posit::es>) return general(x);
@@ -248,7 +257,7 @@ namespace sw { namespace universal { namespace posit_functions {
 	template<typename General, typename Posit, typename Exponent>
 	POSIT_NATIVE_COLD Posit complete_power(Posit x, Exponent y) { return General{}(x, y); }
 
-	/// x^y for a posit, an int or a double y. General as above
+	/// x^y for a posit, an int or a double y
 	template<typename Posit, typename Exponent, typename General>
 	POSIT_NATIVE_INLINE Posit power(Posit x, Exponent y, General general) {
 		constexpr unsigned nbits = Posit::nbits, es = Posit::es;
@@ -297,7 +306,7 @@ namespace sw { namespace universal { namespace posit_functions {
 		else return t + double(std::int64_t((x - t) * 2.0));
 	}
 
-	/// x rounded to an integer. General as above
+	/// x rounded to an integer
 	template<direction d, typename Posit, typename General>
 	POSIT_NATIVE_INLINE Posit to_integer(Posit x, General general) {
 		constexpr unsigned nbits = Posit::nbits, es = Posit::es;
@@ -311,7 +320,7 @@ namespace sw { namespace universal { namespace posit_functions {
 		}
 	}
 
-	/// x without its integer part. General as above
+	/// x without its integer part
 	template<typename Posit, typename General>
 	POSIT_NATIVE_INLINE Posit fraction(Posit x, General general) {
 		constexpr unsigned nbits = Posit::nbits, es = Posit::es;
@@ -336,8 +345,7 @@ namespace sw { namespace universal { namespace posit_functions {
 		n -= over ? 1.0 : 0.0;
 		return r + (over ? y : 0.0);
 	}
-	/// x - n y with the integer n below x / y in magnitude, or for nearest the one next to it, the even one at ties.
-	/// General as above
+	/// x - n y with the integer n below x / y in magnitude, or for nearest the one next to it, the even one at ties
 	template<bool nearest, typename Posit, typename General>
 	POSIT_NATIVE_INLINE Posit remainder(Posit x, Posit y, General general) {
 		constexpr unsigned nbits = Posit::nbits, es = Posit::es;

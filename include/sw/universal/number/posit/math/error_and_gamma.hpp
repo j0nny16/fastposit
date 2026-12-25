@@ -55,53 +55,61 @@ namespace sw { namespace universal {
 	template<unsigned nbits, unsigned es, typename bt>
 	posit<nbits, es, bt> erf(posit<nbits, es, bt> x) {
 		using Posit = posit<nbits, es, bt>;
-		if (x.isnar()) return x;
-		return posit_limbs::evaluate<Posit>([&] { return std::erf(static_cast<double>(x)); }, [&](unsigned W) { return erf(posit_limbs::argument(x, W)); }, posit_limbs::Saturation::none);
+		return posit_functions::remembered(x, [](Posit a) {
+			if (a.isnar()) return a;
+			return posit_limbs::evaluate<Posit>([&] { return std::erf(static_cast<double>(a)); }, [&](unsigned W) { return erf(posit_limbs::argument(a, W)); }, posit_limbs::Saturation::none);
+		});
 	}
 
 	// the complementary error function, 1 - erf(x)
 	template<unsigned nbits, unsigned es, typename bt>
 	posit<nbits, es, bt> erfc(posit<nbits, es, bt> x) {
 		using Posit = posit<nbits, es, bt>;
-		if (x.isnar()) return x;
-		return posit_limbs::evaluate<Posit>([&] { return std::erfc(static_cast<double>(x)); }, [&](unsigned W) { return erfc(posit_limbs::argument(x, W)); }, posit_limbs::Saturation::both);
+		return posit_functions::remembered(x, [](Posit a) {
+			if (a.isnar()) return a;
+			return posit_limbs::evaluate<Posit>([&] { return std::erfc(static_cast<double>(a)); }, [&](unsigned W) { return erfc(posit_limbs::argument(a, W)); }, posit_limbs::Saturation::both);
+		});
 	}
 
 	// the gamma function
 	template<unsigned nbits, unsigned es, typename bt>
 	posit<nbits, es, bt> tgamma(posit<nbits, es, bt> x) {
 		using Posit = posit<nbits, es, bt>;
-		if (x.isnar()) return x;
-		if (posit_limbs::gamma_pole(x)) return Posit(SpecificValue::nar);
-		if constexpr (posit_limbs::exact_doubles<nbits, es>) {
-			const double v = static_cast<double>(x);
-			if (v <= 23.0 && v == std::trunc(v)) {       // 22! has 51 significant bits
-				double factorial = 1.0;
-				for (double i = 2.0; i < v; i += 1.0) factorial *= i;
-				return Posit(factorial);
+		return posit_functions::remembered(x, [](Posit a) {
+			if (a.isnar()) return a;
+			if (posit_limbs::gamma_pole(a)) return Posit(SpecificValue::nar);
+			if constexpr (posit_limbs::exact_doubles<nbits, es>) {
+				const double v = static_cast<double>(a);
+				if (v <= 23.0 && v == std::trunc(v)) {       // 22! has 51 significant bits
+					double factorial = 1.0;
+					for (double i = 2.0; i < v; i += 1.0) factorial *= i;
+					return Posit(factorial);
+				}
 			}
-		}
-		return posit_limbs::evaluate<Posit>([&] { const double y = std::tgamma(static_cast<double>(x)); return (y != 0.0) ? y : posit_limbs::undecided; }, [&](unsigned W) { return tgamma(posit_limbs::argument(x, W)); }, posit_limbs::Saturation::both);
+			return posit_limbs::evaluate<Posit>([&] { const double y = std::tgamma(static_cast<double>(a)); return (y != 0.0) ? y : posit_limbs::undecided; }, [&](unsigned W) { return tgamma(posit_limbs::argument(a, W)); }, posit_limbs::Saturation::both);
+		});
 	}
 
 	// the logarithm of |gamma(x)|
 	template<unsigned nbits, unsigned es, typename bt>
 	posit<nbits, es, bt> lgamma(posit<nbits, es, bt> x) {
 		using Posit = posit<nbits, es, bt>;
-		if (x.isnar()) return x;
-		if (posit_limbs::gamma_pole(x)) return Posit(SpecificValue::nar);
-		// not std::lgamma: it writes the global signgam, and loses its relative accuracy at the zeros
-		if constexpr (posit_limbs::exact_doubles<nbits, es>) {
-			const double v = static_cast<double>(x);
-			if (v == 1.0 || v == 2.0) return Posit(0);
-			double error;
-			const double y = posit_limbs::log_gamma(v, error);
-			if (y - error > 0.0 || y + error < 0.0) {
-				const Posit p(y - error);
-				if (p == Posit(y + error)) return p;
+		return posit_functions::remembered(x, [](Posit a) {
+			if (a.isnar()) return a;
+			if (posit_limbs::gamma_pole(a)) return Posit(SpecificValue::nar);
+			// not std::lgamma: it writes the global signgam, and loses its relative accuracy at the zeros
+			if constexpr (posit_limbs::exact_doubles<nbits, es>) {
+				const double v = static_cast<double>(a);
+				if (v == 1.0 || v == 2.0) return Posit(0);
+				double error;
+				const double y = posit_limbs::log_gamma(v, error);
+				if (y - error > 0.0 || y + error < 0.0) {
+					const Posit p(y - error);
+					if (p == Posit(y + error)) return p;
+				}
 			}
-		}
-		return posit_limbs::evaluate<Posit>([&](unsigned W) { return lgamma(posit_limbs::argument(x, W)); }, posit_limbs::Saturation::overflow);
+			return posit_limbs::evaluate<Posit>([&](unsigned W) { return lgamma(posit_limbs::argument(a, W)); }, posit_limbs::Saturation::overflow);
+		});
 	}
 
 }} // namespace sw::universal
