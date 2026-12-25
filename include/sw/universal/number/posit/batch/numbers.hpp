@@ -25,7 +25,7 @@
 
 namespace sw { namespace universal { namespace posit_approximate {
 
-// Keeps a compiler from looking through a product into the sum that takes it
+// Keeps a compiler from fusing a product into the sum that takes it
 #if defined(__GNUC__) && (defined(__x86_64__) || defined(__SSE2__))
 #define POSIT_LANES_ROUNDED(x) __asm__("" : "+x"(x))
 #elif defined(__GNUC__) && defined(__aarch64__)
