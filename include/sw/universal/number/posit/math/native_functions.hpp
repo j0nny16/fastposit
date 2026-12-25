@@ -393,7 +393,7 @@ namespace sw { namespace universal { namespace posit_functions {
 	// which adding and subtracting an addend rounds. Further out they are powers of two; zero is there as well
 	template<unsigned nbits, unsigned es>
 	POSIT_NATIVE_INLINE bool on_grid(double y) noexcept {
-		constexpr word half = word(nbits - 2u - es) << es;      // so many exponents below 1, and from 1 on
+		constexpr word half = (nbits > 2u + es) ? word(nbits - 2u - es) << es : 0u;      // so many exponents below 1, and from 1 on
 		return ((one_double::bits(y) >> 52) & 2047u) - (1023u - half) < 2u * half;
 	}
 	// decided() for the value of the posit instead of its encoding
@@ -422,15 +422,16 @@ namespace sw { namespace universal { namespace posit_functions {
 
 	/// f(x), or f of two values
 	template<function f, typename Posit, typename General, typename... Number>
-	POSIT_NATIVE_INLINE double evaluate_values(General, double x, Number... y) {
+	POSIT_NATIVE_INLINE double evaluate_values(General general, double x, Number... y) {
 		constexpr unsigned nbits = Posit::nbits, es = Posit::es;
 		static_assert(posit_native::supported<nbits, es>);
-		if constexpr (!tables<nbits>) {
+		if constexpr (tables<nbits> && sizeof...(y) == 0u) return posit_native::to_double<nbits, es>(tabulated(posit_of<Posit>(x), general).code());
+		else {
 			constexpr precision level = first<nbits>;
 			double r;
 			if (decided_value<correct_bits<level>, nbits, es>(approximate<f, level>(x, y...), r)) [[likely]] return r;
+			return complete_values<Posit, General>(x, y...);
 		}
-		return complete_values<Posit, General>(x, y...);
 	}
 	/// x^y for the value of a posit, or an int y. General takes a posit and y
 	template<typename Posit, typename Exponent, typename General>
