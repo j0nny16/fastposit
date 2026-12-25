@@ -177,6 +177,12 @@ namespace {
 		return nrOfFailedTests;
 	}
 
+	/// the terms x(k) y(k) in another order
+	template<typename Posit, typename Generator>
+	void Shuffle(std::vector<Posit>& x, std::vector<Posit>& y, Generator& generator) {
+		for (std::size_t i = x.size(); i > 1; --i) { const std::size_t j = generator() % i; std::swap(x[i - 1], x[j]); std::swap(y[i - 1], y[j]); }
+	}
+
 	/// Sums that are halfway between two posits, or off by the smallest product: p + step / 2 +- minpos^2, in any order, between
 	/// terms that cancel
 	template<typename Posit>
@@ -201,7 +207,7 @@ namespace {
 				x.push_back(u); y.push_back(v); x.push_back(-u); y.push_back(v);
 			}
 			if (generator() % 2 != 0) for (Posit& u : x) u = -u;
-			for (std::size_t i = x.size(); i > 1; --i) { const std::size_t j = generator() % i; std::swap(x[i - 1], x[j]); std::swap(y[i - 1], y[j]); }
+			Shuffle(x, y, generator);
 			const Posit expected = InQuire(x.size(), [&](std::size_t k) { return x[k]; }, [&](std::size_t k) { return y[k]; }, Posit(0));
 			nrOfFailedTests += Report("tie, fdp of vectors", fdp(x, y), expected, reportTestCases);
 			nrOfFailedTests += Report("tie, fdp of arrays", posit_batch::fdp(x.size(), x.data(), y.data()), expected, reportTestCases);
@@ -218,13 +224,42 @@ namespace {
 		return nrOfFailedTests;
 	}
 
+	/// Terms of any size that cancel completely, and one to four products of the smallest posits, which are the result: a native sum
+	/// has lost them, and is 0 or of the size of its error
+	template<typename Posit>
+	int VerifyCancellation(bool reportTestCases, unsigned nrOfRandoms) {
+		std::mt19937_64 generator(8);
+		int nrOfFailedTests = 0;
+		const auto any = [&](std::uint64_t encoding) { Posit p; p.setbits(encoding); return p.isnar() ? Posit(1) : p; };
+		for (unsigned n = 0; n < nrOfRandoms; ++n) {
+			std::vector<Posit> x, y;
+			for (std::size_t pairs = 1 + generator() % (n % 16 == 0 ? 300 : 12); pairs > 0; --pairs) {
+				const Posit u = any(generator()), v = any(generator());
+				x.push_back(u); y.push_back(v); x.push_back(-u); y.push_back(v);
+			}
+			std::vector<Posit> z(x);
+			for (std::size_t left = 1 + generator() % 4; left > 0; --left) {
+				const Posit u = any(1 + generator() % 40), v = any(1 + generator() % 40);
+				x.push_back(generator() % 2 != 0 ? u : -u); y.push_back(v); z.push_back(x.back());
+			}
+			Shuffle(x, y, generator);
+			nrOfFailedTests += VerifyProduct("cancellation", Product<Posit>{ 1, 1, x.size(), x, y, {} }, reportTestCases);
+			std::vector<Posit> same(z);
+			Shuffle(z, same, generator);
+			quire<Posit> q;
+			for (const Posit& u : z) q += u;
+			nrOfFailedTests += Report("cancellation, fused_sum", posit_batch::fused_sum(z.size(), z.data()), quire_resolve(q), reportTestCases);
+		}
+		return nrOfFailedTests;
+	}
+
 	/// The largest sums of a number of terms: all of one sign, or as much of the other sign behind them
 	template<typename Posit>
 	int VerifyLargeSums(bool reportTestCases, std::size_t most) {
 		std::mt19937_64 generator(4);
 		int nrOfFailedTests = 0;
 		const Posit maxpos(SpecificValue::maxpos);
-		for (std::size_t K : { 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 513, 1023, 1024, 1025, 8191, 8192, 8193 }) {
+		for (std::size_t K : { 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 513, 1023, 1024, 1025, 8191, 8192, 8193, 70000 }) {
 			if (K > most) break;
 			for (const Posit& v : { maxpos, Posit(1), Posit(1.9), Posit(-3.4), Posit(0.3) }) for (int kind = 0; kind < 3; ++kind) {
 				Product<Posit> m{ 2, 3, K, std::vector<Posit>(2 * K, v), std::vector<Posit>(3 * K, v), {} };
@@ -354,6 +389,7 @@ namespace {
 		nrOfFailedTestCases += ReportTestResult(VerifyEmptyProducts<Posit>(reportTestCases), tag, "empty products");
 		nrOfFailedTestCases += ReportTestResult(VerifySpecialValues<Posit>(reportTestCases), tag, "NaR and zero");
 		nrOfFailedTestCases += ReportTestResult(VerifyTies<Posit>(reportTestCases, nrOfRandoms), tag, "ties");
+		nrOfFailedTestCases += ReportTestResult(VerifyCancellation<Posit>(reportTestCases, nrOfRandoms / 2), tag, "cancellation");
 		nrOfFailedTestCases += ReportTestResult(VerifyLargeSums<Posit>(reportTestCases, mostTerms), tag, "large sums");
 		nrOfFailedTestCases += ReportTestResult(VerifyRandomProducts<Posit>(reportTestCases, nrOfRounds), tag, "random products");
 #if POSIT_BATCH_AVX2
@@ -400,8 +436,8 @@ try {
 #else
 
 #if REGRESSION_LEVEL_1
-	nrOfFailedTestCases += VerifyBatchSums<posit< 8, 0>>(reportTestCases, 5000, 60, 8193);
-	nrOfFailedTestCases += VerifyBatchSums<posit< 8, 2>>(reportTestCases, 5000, 60, 8193);
+	nrOfFailedTestCases += VerifyBatchSums<posit< 8, 0>>(reportTestCases, 5000, 60, 70000);
+	nrOfFailedTestCases += VerifyBatchSums<posit< 8, 2>>(reportTestCases, 5000, 60, 70000);
 	nrOfFailedTestCases += VerifyBatchSums<posit<16, 1>>(reportTestCases, 5000, 60, 1025);
 	nrOfFailedTestCases += VerifyBatchSums<posit<32, 2>>(reportTestCases, 5000, 60, 1025);
 #if POSIT_BATCH_AVX2

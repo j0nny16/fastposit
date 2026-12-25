@@ -645,7 +645,9 @@ namespace sw { namespace universal { namespace posit_batch {
 			}
 			if (halves) for (std::size_t half = 0; half < 2u; ++half) std::memset(sums_.data() + half * upper_, 0, panels * rows * width * sizeof(std::int32_t));
 			const std::ptrdiff_t next_b = y[panels - 1u].terms(0) - y[0].terms(0);
+			std::size_t parts = 0;                                     // of 16 bits in every lower half: a float holds the sum of 256
 			for (std::size_t k0 = 0; k0 < K_; k0 += block) {
+				if (halves && ++parts > 256u) { carry(panels * rows * width); parts = 2; }
 				const integer_function* const kernel = integer_kernels(halves ? gather::halves : k0 == 0u ? gather::first : gather::add, panels > 1u);
 				const std::size_t pairs = (std::min(K_ - k0, block) + 1u) / 2u;
 				for (std::size_t i = 0, R = 0; i < rows; i += R) {
@@ -656,6 +658,17 @@ namespace sw { namespace universal { namespace posit_batch {
 				}
 			}
 			return halves;
+		}
+
+		// what n lower halves have above 16 bits goes to the upper ones
+		POSIT_AVX2 void carry(std::size_t n) noexcept {
+			for (std::size_t i = 0; i < n; i += 8u) {
+				__m256i* const at = reinterpret_cast<__m256i*>(sums_.data() + i);
+				__m256i* const above = reinterpret_cast<__m256i*>(sums_.data() + upper_ + i);
+				const __m256i low = _mm256_load_si256(at);
+				_mm256_store_si256(above, _mm256_add_epi32(_mm256_load_si256(above), _mm256_srli_epi32(low, 16)));
+				_mm256_store_si256(at, _mm256_and_si256(low, _mm256_set1_epi32(0xFFFF)));
+			}
 		}
 
 		// the sums of a panel to posits
@@ -720,12 +733,12 @@ namespace sw { namespace universal { namespace posit_batch {
 		buffer<float, 64> row_bound_;
 	};
 
-	/// Whether integers may do for the products of two ranges: not with a NaR, nor with zeros alone. The halves
-	/// of sums hold those of 2^8 blocks
+	/// Whether integers may do for the products of two ranges: not with a NaR, nor with zeros alone. The upper half of a sum
+	/// holds 2^20 products of 26 bits
 	template<unsigned es>
 	inline bool suit_integers(const extent& range_a, const extent& range_b, std::size_t K, const extent& range_c) noexcept {
 		constexpr double infinity = std::numeric_limits<double>::infinity();
-		return es <= 2u && K > 0u && K <= 8192u && range_a.largest > 0.0 && range_b.largest > 0.0 && range_a.largest < infinity && range_b.largest < infinity && range_c.largest < infinity;
+		return es <= 2u && K > 0u && K <= (std::size_t(1) << 20) && range_a.largest > 0.0 && range_b.largest > 0.0 && range_a.largest < infinity && range_b.largest < infinity && range_c.largest < infinity;
 	}
 
 	/// The entries out(i, j) = c(j) + sum over k < K of a(i, k) b(j, k), each rounded once, for i < rows and as many columns
