@@ -89,9 +89,9 @@ namespace posit_unpacked {
 		return posit_native::value<nbits, es>(posit_native::complete_sqrt<nbits, es>(posit_native::encode<nbits, es>(x)));
 	}
 	template<unsigned nbits, unsigned es>
-	POSIT_UNPACKED_COLD double fma_in_words(double x, double y, double z) noexcept {
+	POSIT_UNPACKED_COLD double nearest_fma(double x, double y, double z) noexcept {
 		if (x != x || y != y || z != z) return std::bit_cast<double>(posit_native::quiet_nan);
-		return posit_native::value<nbits, es>(code(posit_word::fma<nbits, es>(posit_native::encode<nbits, es>(x), posit_native::encode<nbits, es>(y), posit_native::encode<nbits, es>(z))));
+		return posit_native::value<nbits, es>(posit_native::complete_fma<nbits, es>(posit_native::encode<nbits, es>(x), posit_native::encode<nbits, es>(y), posit_native::encode<nbits, es>(z)));
 	}
 
 	/////////////////////////////////////////////////////////////////////////////////
@@ -166,11 +166,14 @@ namespace posit_unpacked {
 
 		POSIT_NATIVE_INLINE static storage fma(storage x, storage y, storage z) noexcept {
 			if constexpr (!posit_native::fused<nbits, es>) return from(universal::fma(to(x), to(y), to(z)));
+			else if constexpr (posit_native::only_absorbed_terms_matter<nbits, es, 1u>) {
+				const double p = x * y, s = p + z, m = addend_of(s), r = (s + m) - m;
+				if ((r != r) | ((s == p) & (z != 0.0))) [[unlikely]] return nearest_fma<nbits, es>(x, y, z);
+				return r;
+			}
 			else {
-				const double p = x * y, lost = narrow ? 0.0 : std::fma(x, y, -p), s = p + z;
-				const double error = posit_native::sum_error(p, z, s), m = addend_of(s), r = (s + m) - m;
-				const double room  = posit_native::half_step(m) - std::fabs(s - r);
-				if (!(narrow ? std::fabs(error) <= room : (std::fabs(error) + std::fabs(lost)) * 1024.0 <= room)) [[unlikely]] return fma_in_words<nbits, es>(x, y, z);
+				const double s = narrow ? x * y + z : std::fma(x, y, z), m = addend_of(s), r = (s + m) - m;
+				if (!(std::fabs(s - r) < posit_native::half_step(m))) [[unlikely]] return nearest_fma<nbits, es>(x, y, z);
 				return r;
 			}
 		}
