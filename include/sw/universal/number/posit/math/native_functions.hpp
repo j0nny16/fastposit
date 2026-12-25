@@ -356,24 +356,19 @@ namespace sw { namespace universal { namespace posit_functions {
 		}
 	}
 
-	// What is left of |x| after all multiples of |y|. Quotients up to this are exact enough for one step: the integer
-	// below is right, or one too large where |x| is just below a multiple. The product of the integer and |y| is a double,
-	// and so is the rest: it has the last bit of one of the two and is not larger than both
+	// Remainders of quotients up to this take one step. Let |x| = n |y| - d with an integer n and d > 0. A posit larger than
+	// another has no lower last bit, so d is at least the last bit of |y|, which has at most 30: |x / y| <= n - 2^-30. A
+	// double below 2^22 is within 2^-32 of its quotient, so the integer in the double is the one in x / y. Its product with
+	// |y| is a double, and so is what is left of |x|
 	inline constexpr double one_step = 0x1p22;
-	POSIT_NATIVE_INLINE double rest(double x, double y, double& n) noexcept {
-		n = double(std::int64_t(x / y));
-		const double r = one_double::fnma(n, y, x);
-		const bool over = r < 0.0;
-		n -= over ? 1.0 : 0.0;
-		return r + (over ? y : 0.0);
-	}
 	// x - n y with the integer n below x / y in magnitude, or for nearest the one next to it, the even one at ties. NaN
 	// where that takes more than one step
 	template<bool nearest>
 	POSIT_NATIVE_INLINE double exact_remainder(double x, double y) noexcept {
 		const double a = std::fabs(x), b = std::fabs(y);
 		if (!(a < b * one_step)) [[unlikely]] return one_double::nan;
-		double n, r = rest(a, b, n);
+		const double n = double(std::int64_t(a / b));
+		double r = one_double::fnma(n, b, a);
 		if constexpr (nearest) {
 			const double twice = r + r;
 			const bool odd = (std::int64_t(n) & 1) != 0;
