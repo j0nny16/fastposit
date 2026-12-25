@@ -269,6 +269,18 @@ namespace {
 				nrOfFailedTests += VerifyProduct("large sum", m, reportTestCases);
 			}
 		}
+		// Many posits of one sign, and as much of the other sign in fewer terms behind them: no partial sum may overflow, and the
+		// result does not saturate, which would hide it
+		constexpr std::size_t K = 8192;
+		if (K <= most) for (std::size_t factor = 2; factor <= K / 2; factor *= 2) for (unsigned round = 0; round < 30; ++round) {
+			const Posit p = AnyPosit<Posit>(generator), other = Posit(-double(factor) * double(p));
+			std::vector<Posit> x(K, p);
+			x.resize(K + K / factor, other);
+			const std::vector<Posit> ones(x.size(), Posit(1));
+			const Posit expected = InQuire(x.size(), [&](std::size_t k) { return x[k]; }, [&](std::size_t) { return Posit(1); }, Posit(0));
+			nrOfFailedTests += Report("large sum, fused_sum", posit_batch::fused_sum(x.size(), x.data()), expected, reportTestCases);
+			nrOfFailedTests += Report("large sum, fdp", posit_batch::fdp(x.size(), x.data(), ones.data()), expected, reportTestCases);
+		}
 		return nrOfFailedTests;
 	}
 
