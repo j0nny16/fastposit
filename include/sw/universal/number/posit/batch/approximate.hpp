@@ -29,6 +29,7 @@
 #include <vector>
 #include <universal/number/posit/batch.hpp>
 #include <universal/number/posit/batch/numbers.hpp>
+#include <universal/number/posit/batch/numbers_memory.hpp>
 
 namespace sw { namespace universal { namespace posit_approximate {
 
@@ -60,66 +61,35 @@ namespace sw { namespace universal { namespace posit_approximate {
 
 #if POSIT_BATCH_AVX2
 	template<typename T> inline constexpr bool has_vectors = std::is_same_v<T, float> || std::is_same_v<T, double>;
-	template<unsigned nbits, unsigned es, typename bt> inline constexpr bool has_vectors<posit<nbits, es, bt>> = posit_batch::vectorizable<nbits, es, bt>;
+	template<unsigned nbits, unsigned es, typename bt> inline constexpr bool has_vectors<posit<nbits, es, bt>> = posit_batch::vectorizable<nbits, es, bt> && posit_native::supported<nbits, es>;
 
-	template<typename Real, typename T>
-	POSIT_AVX2_INLINE void load(numbers<vector_lanes<Real>>& x, const T* p) noexcept {
-		if constexpr (std::is_same_v<Real, double>) {
-			const posit_batch::eight_doubles d = posit_batch::converting::element<T>::load(p);
-			x.part[0] = d.lo; x.part[1] = d.hi;
-		}
-		else if constexpr (std::is_same_v<T, float>) { x.part[0] = _mm256_loadu_ps(p); x.part[1] = _mm256_loadu_ps(p + 8); }
-		else {
-			using Eight = posit_batch::eight<T::nbits, T::es, posit_batch::single_lanes>;
-			x.part[0] = Eight::load(p).v[0]; x.part[1] = Eight::load(p + 8).v[0];
-		}
-	}
-	template<typename Real, typename T>
-	POSIT_AVX2_INLINE void store(T* p, const numbers<vector_lanes<Real>>& x) noexcept {
-		if constexpr (std::is_same_v<Real, double>) posit_batch::converting::element<T>::store(p, { x.part[0], x.part[1] });
-		else if constexpr (std::is_same_v<T, float>) { _mm256_storeu_ps(p, x.part[0]); _mm256_storeu_ps(p + 8, x.part[1]); }
-		else {
-			using Eight = posit_batch::eight<T::nbits, T::es, posit_batch::single_lanes>;
-			Eight{ { x.part[0] } }.store(p); Eight{ { x.part[1] } }.store(p + 8);
-		}
-	}
-	// the last elements of an array, with zeros behind them
-	template<typename Real, typename T>
-	POSIT_AVX2_INLINE void load(numbers<vector_lanes<Real>>& x, const T* p, std::size_t here) noexcept {
-		constexpr std::size_t size = numbers<vector_lanes<Real>>::size;
-		if (here == size) { load(x, p); return; }
-		alignas(32) unsigned char part[size * sizeof(T)] = {};
-		std::memcpy(part, static_cast<const void*>(p), here * sizeof(T));
-		load(x, reinterpret_cast<const T*>(part));
-	}
-	template<typename Real, typename T>
-	POSIT_AVX2_INLINE void store(T* p, const numbers<vector_lanes<Real>>& x, std::size_t here) noexcept {
-		constexpr std::size_t size = numbers<vector_lanes<Real>>::size;
-		if (here == size) { store(p, x); return; }
-		alignas(32) unsigned char part[size * sizeof(T)];
-		store(reinterpret_cast<T*>(part), x);
-		std::memcpy(static_cast<void*>(p), part, here * sizeof(T));
-	}
-	template<typename Real, typename T>
-	POSIT_AVX2_INLINE void store(const T*, const numbers<vector_lanes<Real>>&, std::size_t) noexcept {}
+	// the elements behind the last whole vector of an array, with zeros behind them: an array of one vector
+	template<typename T>
+	class last_elements {
+	public:
+		last_elements(T* first, std::size_t n) noexcept : array(first), bytes(n * sizeof(T)) { std::memcpy(copy, static_cast<const void*>(first), bytes); }
+		T* data() noexcept { return reinterpret_cast<T*>(copy); }
+		void write_back() const noexcept { if constexpr (!std::is_const_v<T>) std::memcpy(static_cast<void*>(array), copy, bytes); }
+	private:
+		alignas(16) unsigned char copy[64] = {};
+		T* array;
+		std::size_t bytes;
+	};
 
-	// flatten puts the formula into the loop, although it is no function for AVX2
+	// whole vectors. flatten puts the formula into the loop, although it is no function for AVX2. clang applies it to
+	// direct calls only
 	template<typename Real, typename F, typename... T>
-	POSIT_AVX2 __attribute__((flatten)) void transform_vectors(std::size_t n, F f, T*... x) {
+	POSIT_AVX2 __attribute__((flatten, noinline)) void transform_vectors(std::size_t n, F f, T*... x) {
 		using Numbers = numbers<vector_lanes<Real>>;
 		for (std::size_t i = 0; i < n; i += Numbers::size) {
-			const std::size_t here = std::min(n - i, Numbers::size);
-			[&](per<Numbers, T>... v) POSIT_AVX2_STEP {
-				(load(v, x + i, here), ...);
+			[&](per<Numbers, T>... v) POSIT_AVX2_STEP __attribute__((flatten)) {
+				(load(v, x + i), ...);
 				f(v...);
-				(store(x + i, v, here), ...);
+				(store(x + i, v), ...);
 			}(per<Numbers, T>()...);
 		}
 	}
 #endif // POSIT_BATCH_AVX2
-
-	template<typename Real, typename T> inline void store_one(T* p, Real x) { *p = T(x); }
-	template<typename Real, typename T> inline void store_one(const T*, Real) noexcept {}
 
 	template<typename Real, typename F, typename... T>
 	void transform_single(std::size_t n, F f, T*... x) {
@@ -156,7 +126,15 @@ namespace sw { namespace universal { namespace posit_approximate {
 		static_assert((!std::is_const_v<T> || ...), "transform: there is no array for a result");
 #if POSIT_BATCH_AVX2
 		if constexpr ((has_vectors<std::remove_const_t<T>> && ...)) {
-			if (posit_batch::available()) { transform_vectors<Real>(n, f, x...); return; }
+			if (posit_batch::available()) {
+				constexpr std::size_t size = numbers<vector_lanes<Real>>::size;
+				const std::size_t whole = n / size * size;
+				if (whole > 0u) transform_vectors<Real>(whole, f, x...);
+				if (whole < n) {
+					[&](auto&&... last) { transform_vectors<Real>(size, f, last.data()...); (last.write_back(), ...); }(last_elements<T>(x + whole, n - whole)...);
+				}
+				return;
+			}
 		}
 #endif
 		transform_single<Real>(n, f, x...);
@@ -168,53 +146,50 @@ namespace sw { namespace universal { namespace posit_approximate {
 	inline constexpr std::size_t sum_block = 4096;                    // elements that are added up on their own
 
 #if POSIT_BATCH_AVX2
+	// adds the terms of whole vectors to one sum for each place in a vector
 	template<typename Real, typename F, typename... T>
-	POSIT_AVX2 __attribute__((flatten)) double sum_vectors(std::size_t n, F f, const T*... x) {
+	POSIT_AVX2 __attribute__((flatten, noinline)) void sum_vectors(std::size_t n, double* sums, F f, const T*... x) {
 		using Numbers = numbers<vector_lanes<Real>>;
-		double total = 0.0;
-		for (std::size_t first = 0; first < n; first += sum_block) {
-			const std::size_t last = std::min(n, first + sum_block);
-			__m256d s[4] = { _mm256_setzero_pd(), _mm256_setzero_pd(), _mm256_setzero_pd(), _mm256_setzero_pd() };
-			for (std::size_t i = first; i < last; i += Numbers::size) {
-				const std::size_t here = std::min(last - i, Numbers::size);
-				Numbers term = [&](per<Numbers, T>... v) POSIT_AVX2_STEP {
-					(load(v, x + i, here), ...);
-					return Numbers(f(v...));
-				}(per<Numbers, T>()...);
-				if (here < Numbers::size) {                              // f of the zeros behind the arrays is no term
-					alignas(32) Real part[Numbers::size] = {};
-					std::memcpy(part, term.part, here * sizeof(Real));
-					std::memcpy(term.part, part, sizeof part);
-				}
-				if constexpr (std::is_same_v<Real, double>) {
-					s[0] = _mm256_add_pd(s[0], term.part[0]);
-					s[1] = _mm256_add_pd(s[1], term.part[1]);
-				}
-				else for (std::size_t k = 0; k < 2; ++k) {
-					s[2 * k]     = _mm256_add_pd(s[2 * k], _mm256_cvtps_pd(_mm256_castps256_ps128(term.part[k])));
-					s[2 * k + 1] = _mm256_add_pd(s[2 * k + 1], _mm256_cvtps_pd(_mm256_extractf128_ps(term.part[k], 1)));
+		__m256d s[Numbers::size / 4u];
+		for (std::size_t k = 0; k < Numbers::size / 4u; ++k) s[k] = _mm256_loadu_pd(sums + 4u * k);
+		for (std::size_t i = 0; i < n; i += Numbers::size) {
+			const Numbers term = [&](per<Numbers, T>... v) POSIT_AVX2_STEP __attribute__((flatten)) {
+				(load(v, x + i), ...);
+				return Numbers(f(v...));
+			}(per<Numbers, T>()...);
+			for (std::size_t k = 0; k < 2u; ++k) {
+				if constexpr (std::is_same_v<Real, double>) s[k] = _mm256_add_pd(s[k], term.part[k]);
+				else {
+					s[2u * k]      = _mm256_add_pd(s[2u * k], _mm256_cvtps_pd(_mm256_castps256_ps128(term.part[k])));
+					s[2u * k + 1u] = _mm256_add_pd(s[2u * k + 1u], _mm256_cvtps_pd(_mm256_extractf128_ps(term.part[k], 1)));
 				}
 			}
-			alignas(32) double t[4];
-			_mm256_store_pd(t, _mm256_add_pd(_mm256_add_pd(s[0], s[1]), _mm256_add_pd(s[2], s[3])));
-			total += (t[0] + t[1]) + (t[2] + t[3]);
+		}
+		for (std::size_t k = 0; k < Numbers::size / 4u; ++k) _mm256_storeu_pd(sums + 4u * k, s[k]);
+	}
+#endif
+
+	// blocks(first, here, sums) adds the terms of a block of elements to its sums, one for each place in a vector
+	template<std::size_t size, typename F>
+	double sum_of_blocks(std::size_t n, F blocks) {
+		double total = 0.0;
+		for (std::size_t first = 0; first < n; first += sum_block) {
+			double sums[size] = {};
+			blocks(first, std::min(n - first, sum_block), sums);
+			for (std::size_t half = size / 2u; half > 0u; half /= 2u) for (std::size_t k = 0; k < half; ++k) sums[k] += sums[k + half];
+			total += sums[0];
 		}
 		return total;
 	}
-#endif
 
 	// the same additions, one after the other
 	template<typename Real, typename F, typename... T>
 	double sum_single(std::size_t n, F f, const T*... x) {
 		using Numbers = numbers<one_lane<Real>>;
-		double total = 0.0;
-		for (std::size_t first = 0; first < n; first += sum_block) {
-			double s[16] = {}, t[4];
-			for (std::size_t i = first; i < std::min(n, first + sum_block); ++i) s[(i - first) % (64u / sizeof(Real))] += double(Numbers(f(Numbers(Real(x[i]))...)).part[0]);
-			for (std::size_t k = 0; k < 4; ++k) t[k] = (s[k] + s[k + 4]) + (s[k + 8] + s[k + 12]);
-			total += (t[0] + t[1]) + (t[2] + t[3]);
-		}
-		return total;
+		constexpr std::size_t size = 64u / sizeof(Real);
+		return sum_of_blocks<size>(n, [&](std::size_t first, std::size_t here, double* sums) {
+			for (std::size_t i = 0; i < here; ++i) sums[i % size] += double(Numbers(f(Numbers(Real(x[first + i]))...)).part[0]);
+		});
 	}
 
 	/// The sum of f(x[i]...) over i < n, with native numbers for the elements of the arrays as in transform(). A squared distance:
@@ -230,7 +205,15 @@ namespace sw { namespace universal { namespace posit_approximate {
 		static_assert(valid<Real, T...>, "sum: arrays of float, double, or posits whose values are all of the native type");
 #if POSIT_BATCH_AVX2
 		if constexpr ((has_vectors<T> && ...)) {
-			if (posit_batch::available()) return sum_vectors<Real>(n, f, x...);
+			constexpr std::size_t size = numbers<vector_lanes<Real>>::size;
+			if (posit_batch::available()) return sum_of_blocks<size>(n, [&](std::size_t first, std::size_t here, double* sums) {
+				const std::size_t whole = here / size * size;
+				if (whole > 0u) sum_vectors<Real>(whole, sums, f, x + first...);
+				if (whole == here) return;
+				double rest[size] = {};                                     // f of the zeros behind the arrays is no term
+				[&](auto&&... last) { sum_vectors<Real>(size, rest, f, last.data()...); }(last_elements<const T>(x + first + whole, here - whole)...);
+				for (std::size_t k = 0; k < here - whole; ++k) sums[k] += rest[k];
+			});
 		}
 #endif
 		return sum_single<Real>(n, f, x...);
@@ -250,69 +233,77 @@ namespace sw { namespace universal { namespace posit_approximate {
 
 	inline constexpr std::size_t matmul_block = 256;                  // terms that are added up on their own
 
+	/// Whether matmul() is a function of its own. Floats are twice as many as the doubles of the exact one for 16 bits. For 8 bits that one
+	/// computes with integers, faster than floats would, and for 32 bits floats are not enough
+	template<typename Posit> inline constexpr bool adds_floats = false;
+	template<unsigned es, typename bt> inline constexpr bool adds_floats<posit<16u, es, bt>> = fits_single<posit<16u, es, bt>>;
+
 #if POSIT_BATCH_AVX2
 	static_assert(matmul_block == posit_batch::block_terms);
 
+	// the values of a line, and a line of rounded values, of which a whole vector is one store if there is room for it
+	template<typename Posit>
+	POSIT_AVX2 inline void read_line(const Posit* from, std::size_t n, float* to) noexcept {
+		std::size_t k = 0;
+		for (; k + 8u <= n; k += 8u) _mm256_storeu_ps(to + k, floats_of<Posit::es>(encodings_at<16u>(from + k)));
+		if (k < n) _mm256_storeu_ps(to + k, floats_of<Posit::es>(encodings_at<16u>(last_elements<const Posit>(from + k, n - k).data())));
+	}
+	template<typename Posit>
+	POSIT_AVX2 inline void round_line(const float* from, std::size_t n, std::size_t room, Posit* to) noexcept {
+		for (std::size_t j = 0; j < n; j += 8u) {
+			const __m256i r = _mm256_and_si256(encodings_of<16u, Posit::es>(_mm256_loadu_ps(from + j)), _mm256_set1_epi32(0xFFFF));
+			const __m128i eight = _mm_packus_epi32(_mm256_castsi256_si128(r), _mm256_extracti128_si256(r, 1));
+			if (j + 8u <= room) _mm_storeu_si128(reinterpret_cast<__m128i*>(to + j), eight);
+			else { alignas(16) unsigned char part[16]; _mm_store_si128(reinterpret_cast<__m128i*>(part), eight); std::memcpy(static_cast<void*>(to + j), part, (n - j) * sizeof(Posit)); }
+		}
+	}
 	// n numbers, a multiple of 8: a number less itself is zero, or NaN
-	template<typename L>
-	POSIT_AVX2 inline bool all_finite(const typename L::Real* x, std::size_t n) noexcept {
-		typename L::V rest = L::zero();
-		for (std::size_t i = 0; i < n; i += L::W) rest = L::add(rest, L::sub(L::load(x + i), L::load(x + i)));
-		alignas(32) typename L::Real part[L::W];
-		L::store(part, rest);
-		return std::all_of(part, part + L::W, [](auto r) { return r == 0; });
+	POSIT_AVX2 inline bool all_finite(const float* x, std::size_t n) noexcept {
+		__m256 rest = _mm256_setzero_ps();
+		for (std::size_t i = 0; i < n; i += 8u) rest = _mm256_add_ps(rest, _mm256_sub_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(x + i)));
+		return _mm256_movemask_ps(_mm256_cmp_ps(rest, rest, _CMP_UNORD_Q)) == 0;
 	}
 
-	// n numbers as posits. to has room for some more than n: a whole vector is one store
-	template<typename L, unsigned nbits, unsigned es, typename bt>
-	POSIT_AVX2 inline void round_line(const typename L::Real* s, std::size_t n, std::size_t room, posit<nbits, es, bt>* to) noexcept {
-		if ((n + 7u) / 8u * 8u > room) posit_batch::encode_line(s, n, to);
-		else for (std::size_t j = 0; j < n; j += 8) posit_batch::eight<nbits, es, L>::from(s + j).store(to + j);
-	}
-
-	template<typename Real, unsigned nbits, unsigned es, typename bt>
-	void matmul_vectors(std::size_t rows, std::size_t columns, std::size_t K, const matrix_view<posit<nbits, es, bt>>& a, const matrix_view<posit<nbits, es, bt>>& b,
-	                    const posit<nbits, es, bt>* c, posit<nbits, es, bt>* out, std::size_t out_step) {
-		using namespace posit_batch;
-		using Posit = posit<nbits, es, bt>;
-		using L = lanes_of<Real>;
-		constexpr std::size_t width = panel_width<Real>, block_rows = 16 * kernel_rows;
+	template<typename Posit>
+	void matmul_vectors(std::size_t rows, std::size_t columns, std::size_t K, const matrix_view<Posit>& a, const matrix_view<Posit>& b, const Posit* c, Posit* out, std::size_t out_step) {
+		using L = posit_batch::single_lanes;
+		constexpr std::size_t width = posit_batch::panel_width<float>, block_rows = 16 * posit_batch::kernel_rows;
 		const std::size_t panels = (columns + width - 1) / width, stride = panels * width, height = std::min(rows, block_rows);
 
 		// b as panels of columns, term by term
-		buffer<Real> packed(stride * K), start(stride);
+		posit_batch::buffer<float> packed(stride * K), start(stride);
 		std::vector<std::ptrdiff_t> b_row(columns), b_column(K), a_row(height), a_column(K);
 		std::vector<double> unused(stride);
 		for (std::size_t j = 0; j < columns; ++j) b_row[j] = std::ptrdiff_t(j) * b.column_step;
 		for (std::size_t k = 0; k < K; ++k) b_column[k] = std::ptrdiff_t(k) * b.row_step;
-		for (std::size_t p = 0; p < panels; ++p) pack<L>(b.data, b_row.data() + p * width, std::min(columns - p * width, width), b_column.data(), K, packed.data() + p * width * K, unused.data());
-		for (std::size_t j = 0; j < stride; ++j) start[j] = (c != nullptr && j < columns) ? Real(c[j]) : Real(0);
+		for (std::size_t p = 0; p < panels; ++p) posit_batch::pack<L>(b.data, b_row.data() + p * width, std::min(columns - p * width, width), b_column.data(), K, packed.data() + p * width * K, unused.data());
+		for (std::size_t j = 0; j < stride; ++j) start[j] = (c != nullptr && j < columns) ? float(c[j]) : 0.0f;
 
-		// a in blocks of rows, decoded along the direction in which it is stored
+		// a in blocks of rows, read along the direction in which it is stored
 		const bool by_columns = a.row_step == 1 && a.column_step != 1;
 		for (std::size_t i = 0; i < height; ++i) a_row[i] = std::ptrdiff_t(by_columns ? i : i * K);
 		for (std::size_t k = 0; k < K; ++k) a_column[k] = std::ptrdiff_t(by_columns ? k * height : k);
-		buffer<Real> x(height * K), sums(height * stride);
+		posit_batch::buffer<float> x(height * K + 8u), sums(height * stride);          // reading a line writes whole vectors
 		std::vector<Posit> line(by_columns || a.column_step == 1 ? 0u : K);
 		for (std::size_t first = 0; first < rows; first += block_rows) {
 			const std::size_t here = std::min(rows - first, block_rows);
 			const Posit* const from = a.data + std::ptrdiff_t(first) * a.row_step;
-			if (a.column_step == 1 && a.row_step == std::ptrdiff_t(K)) decode(from, here * K, x.data());
-			else if (by_columns) for (std::size_t k = 0; k < K; ++k) decode(from + std::ptrdiff_t(k) * a.column_step, here, x.data() + k * height);
+			if (a.column_step == 1 && a.row_step == std::ptrdiff_t(K)) read_line(from, here * K, x.data());
+			else if (by_columns) for (std::size_t k = 0; k < K; ++k) read_line(from + std::ptrdiff_t(k) * a.column_step, here, x.data() + k * height);
 			else for (std::size_t i = 0; i < here; ++i) {
 				const Posit* row = from + std::ptrdiff_t(i) * a.row_step;
 				if (a.column_step != 1) { for (std::size_t k = 0; k < K; ++k) line[k] = row[std::ptrdiff_t(k) * a.column_step]; row = line.data(); }
-				decode(row, K, x.data() + i * K);
+				read_line(row, K, x.data() + i * K);
 			}
-			for (std::size_t i = 0; i < here; ++i) std::memcpy(sums.data() + i * stride, start.data(), stride * sizeof(Real));
-			for (std::size_t k = 0; k < K; k += block_terms) {
+			for (std::size_t i = 0; i < here; ++i) std::memcpy(sums.data() + i * stride, start.data(), stride * sizeof(float));
+			for (std::size_t k = 0; k < K; k += matmul_block) {
 				for (std::size_t p = 0; p < panels; ++p) {
-					multiply_panel<L>(here, std::min(K - k, block_terms), x.data(), a_row.data(), a_column.data() + k, packed.data() + (p * K + k) * width, sums.data() + p * width, stride);
+					posit_batch::multiply_panel<L>(here, std::min(K - k, matmul_block), x.data(), a_row.data(), a_column.data() + k, packed.data() + (p * K + k) * width, sums.data() + p * width, stride);
 				}
 			}
 			// the end of a line may reach into the next one, which comes after it
-			for (std::size_t i = 0; i < here; ++i) round_line<L>(sums.data() + i * stride, columns, out_step == columns ? (rows - first - i) * columns : columns, out + (first + i) * out_step);
-			if (all_finite<L>(sums.data(), here * stride)) continue;
+			for (std::size_t i = 0; i < here; ++i) round_line(sums.data() + i * stride, columns, out_step == columns ? (rows - first - i) * columns : columns, out + (first + i) * out_step);
+			if (all_finite(sums.data(), here * stride)) continue;
 			// a NaR, but zero times NaR is zero in a quire, or numbers too large for floats
 			for (std::size_t i = 0; i < here; ++i) for (std::size_t j = 0; j < columns; ++j) {
 				if (!std::isfinite(sums[i * stride + j])) out[(first + i) * out_step + j] = exact_entry(a, b, c, first + i, j, K);
@@ -322,37 +313,35 @@ namespace sw { namespace universal { namespace posit_approximate {
 #endif
 
 	// the same operations for one entry after the other
-	template<typename Real, unsigned nbits, unsigned es, typename bt>
-	void matmul_single(std::size_t rows, std::size_t columns, std::size_t K, const matrix_view<posit<nbits, es, bt>>& a, const matrix_view<posit<nbits, es, bt>>& b,
-	                   const posit<nbits, es, bt>* c, posit<nbits, es, bt>* out, std::size_t out_step) {
-		std::vector<Real> x(rows * K), y(columns * K);
-		for (std::size_t i = 0; i < rows; ++i) for (std::size_t k = 0; k < K; ++k) x[i * K + k] = Real(a(i, k));
-		for (std::size_t j = 0; j < columns; ++j) for (std::size_t k = 0; k < K; ++k) y[j * K + k] = Real(b(k, j));
+	template<typename Posit>
+	void matmul_single(std::size_t rows, std::size_t columns, std::size_t K, const matrix_view<Posit>& a, const matrix_view<Posit>& b, const Posit* c, Posit* out, std::size_t out_step) {
+		std::vector<float> x(rows * K), y(columns * K);
+		for (std::size_t i = 0; i < rows; ++i) for (std::size_t k = 0; k < K; ++k) x[i * K + k] = float(a(i, k));
+		for (std::size_t j = 0; j < columns; ++j) for (std::size_t k = 0; k < K; ++k) y[j * K + k] = float(b(k, j));
 		for (std::size_t i = 0; i < rows; ++i) for (std::size_t j = 0; j < columns; ++j) {
-			Real s = c != nullptr ? Real(c[j]) : Real(0);
+			float s = c != nullptr ? float(c[j]) : 0.0f;
 			for (std::size_t first = 0; first < K; first += matmul_block) {
-				Real block = 0;
+				float block = 0.0f;
 				for (std::size_t k = first; k < std::min(K, first + matmul_block); ++k) block = std::fma(x[i * K + k], y[j * K + k], block);
 				s += block;
 			}
-			out[i * out_step + j] = std::isfinite(s) ? posit<nbits, es, bt>(s) : exact_entry(a, b, c, i, j, K);
+			if (std::isfinite(s)) store_one(out + i * out_step + j, s);
+			else out[i * out_step + j] = exact_entry(a, b, c, i, j, K);
 		}
 	}
 
 	/// How far the sum behind a result of matmul() is off the exact one at most, relative to |c[j]| + the sum of all |a(i, k) b(k, j)|
-	template<typename Posit>
-	constexpr double matmul_error(std::size_t K) noexcept {
-		constexpr double unit = std::is_same_v<native_for<Posit>, float> ? 0x1p-24 : 0x1p-53;
-		return (double(std::min(K, matmul_block)) + double(K / matmul_block) + 3.0) * unit;
-	}
+	constexpr double matmul_error(std::size_t K) noexcept { return (double(std::min(K, matmul_block)) + double(K / matmul_block) + 3.0) * 0x1p-24; }
 
 	/// out(i, j) = c[j] + sum over k < K of a(i, k) b(k, j) for i < rows, j < columns. The arguments are those of posit_batch::matmul:
 	/// out is stored row by row, out_step apart, and c may be null.
 	///
-	/// Error: a result is the posit nearest to a native sum, and matmul_error() bounds what that is off the exact one. On normally
-	/// distributed numbers all results of 8 and 32 bits were the exact ones, and of 16 bits all but 0.05 to 0.4 percent, which
-	/// were a neighbor, or a few units off next to zero. Where the terms cancel to a hundredth of their size or less, 13 to 60
-	/// percent of the results of 16 bits differ, by up to a thousand units.
+	/// For posits of 16 bits the sums are floats. For all others this is posit_batch::matmul: nothing faster is known.
+	///
+	/// Error: a result is the posit nearest to a sum of floats, and matmul_error() bounds what that is off the exact one. On
+	/// normally distributed numbers 0.05 to 0.4 percent of the results were not the exact ones but a neighbor, or a few units
+	/// off next to zero. Where the terms cancel to a hundredth of their size or less, up to 56 percent differ, by up to
+	/// 1500 units.
 	///
 	/// Safe where a sum is about as large as its terms, or its small values do not matter: in the layers of a neural network. Not
 	/// for residuals, orthogonal vectors and other small differences of large sums, which are what a quire is for.
@@ -362,14 +351,16 @@ namespace sw { namespace universal { namespace posit_approximate {
 	void matmul(std::size_t rows, std::size_t columns, std::size_t K, const matrix_view<posit<nbits, es, bt>>& a, const matrix_view<posit<nbits, es, bt>>& b,
 	            const posit<nbits, es, bt>* c, posit<nbits, es, bt>* out, std::size_t out_step) {
 		using Posit = posit<nbits, es, bt>;
-		static_assert(is_element<Posit>, "matmul: posits whose values are all doubles");
-		if (rows == 0u || columns == 0u) return;
+		if constexpr (!adds_floats<Posit>) posit_batch::matmul(rows, columns, K, a, b, c, out, out_step);
+		else {
+			if (rows == 0u || columns == 0u) return;
 #if POSIT_BATCH_AVX2
-		if constexpr (has_vectors<Posit>) {
-			if (posit_batch::available()) { matmul_vectors<native_for<Posit>>(rows, columns, K, a, b, c, out, out_step); return; }
-		}
+			if constexpr (has_vectors<Posit>) {
+				if (posit_batch::available()) { matmul_vectors(rows, columns, K, a, b, c, out, out_step); return; }
+			}
 #endif
-		matmul_single<native_for<Posit>>(rows, columns, K, a, b, c, out, out_step);
+			matmul_single(rows, columns, K, a, b, c, out, out_step);
+		}
 	}
 
 	/// out = a b for matrices stored row by row without gaps

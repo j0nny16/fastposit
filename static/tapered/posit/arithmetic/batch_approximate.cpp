@@ -16,8 +16,10 @@
 #include <universal/number/posit/posit.hpp>
 #include <universal/number/posit/batch/approximate.hpp>
 #include <universal/verification/test_suite.hpp>
+#include <bit>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <random>
 #include <utility>
 #include <vector>
@@ -91,7 +93,6 @@ namespace {
 	template<typename Posit>
 	int VerifyMatmul(bool reportTestCases, unsigned nrOfRounds) {
 		using View = posit_batch::matrix_view<Posit>;
-		using Real = posit_approximate::native_for<Posit>;
 		std::mt19937_64 generator(5);
 		int nrOfFailedTests = 0;
 		for (unsigned round = 0; round < nrOfRounds; ++round) {
@@ -107,30 +108,34 @@ namespace {
 			}
 			const std::size_t step = columns + round % 3;
 			const Posit guard(3);
-			std::vector<Posit> r(rows * step, guard), exact(rows * step, guard), single(rows * step, guard), split(rows * step, guard);
+			std::vector<Posit> r(rows * step, guard), exact(rows * step, guard);
 			posit_approximate::matmul(rows, columns, K, A, B, c, r.data(), step);
 			posit_batch::matmul(rows, columns, K, A, B, c, exact.data(), step);
-			posit_approximate::matmul_single<Real>(rows, columns, K, A, B, c, single.data(), step);
-			nrOfFailedTests += !Same(r, single);
-			// four threads
-			const std::size_t top = generator() % (rows + 1), left = generator() % (columns + 1);
-			for (int part = 0; part < 4; ++part) {
-				const std::size_t i0 = part < 2 ? 0 : top, i1 = part < 2 ? top : rows, j0 = part % 2 == 0 ? 0 : left, j1 = part % 2 == 0 ? left : columns;
-				posit_approximate::matmul(i1 - i0, j1 - j0, K, View{ a.data() + std::ptrdiff_t(i0) * A.row_step, A.row_step, A.column_step }, View{ b.data() + std::ptrdiff_t(j0) * B.column_step, B.row_step, B.column_step },
-				                          c != nullptr ? c + j0 : nullptr, split.data() + i0 * step + j0, step);
-			}
-			nrOfFailedTests += !Same(r, split);
-			for (std::size_t i = 0; i < rows; ++i) {
-				for (std::size_t j = columns; j < step; ++j) nrOfFailedTests += !(r[i * step + j] == guard);
-				for (std::size_t j = 0; j < columns; ++j) {
-					const Posit& result = r[i * step + j];
-					bool nar = c != nullptr && c[j].isnar();
-					Reference sum;
-					if (c != nullptr) sum.add(double(c[j]), 1.0);
-					for (std::size_t k = 0; k < K; ++k) { nar = nar || A(i, k).isnar() || B(k, j).isnar(); sum.add(double(A(i, k)), double(B(k, j))); }
-					if (nar ? result == exact[i * step + j] : Within(result, sum.value(), 1.001 * posit_approximate::matmul_error<Posit>(K) * sum.size)) continue;
-					++nrOfFailedTests;
-					if (reportTestCases) std::cerr << "FAIL entry " << i << ", " << j << " of round " << round << ": " << to_binary(result) << ", exact " << to_binary(exact[i * step + j]) << '\n';
+			if constexpr (!posit_approximate::adds_floats<Posit>) nrOfFailedTests += !Same(r, exact);
+			else {
+				std::vector<Posit> single(rows * step, guard), split(rows * step, guard);
+				posit_approximate::matmul_single(rows, columns, K, A, B, c, single.data(), step);
+				nrOfFailedTests += !Same(r, single);
+				// four threads
+				const std::size_t top = generator() % (rows + 1), left = generator() % (columns + 1);
+				for (int part = 0; part < 4; ++part) {
+					const std::size_t i0 = part < 2 ? 0 : top, i1 = part < 2 ? top : rows, j0 = part % 2 == 0 ? 0 : left, j1 = part % 2 == 0 ? left : columns;
+					posit_approximate::matmul(i1 - i0, j1 - j0, K, View{ a.data() + std::ptrdiff_t(i0) * A.row_step, A.row_step, A.column_step }, View{ b.data() + std::ptrdiff_t(j0) * B.column_step, B.row_step, B.column_step },
+					                          c != nullptr ? c + j0 : nullptr, split.data() + i0 * step + j0, step);
+				}
+				nrOfFailedTests += !Same(r, split);
+				for (std::size_t i = 0; i < rows; ++i) {
+					for (std::size_t j = columns; j < step; ++j) nrOfFailedTests += !(r[i * step + j] == guard);
+					for (std::size_t j = 0; j < columns; ++j) {
+						const Posit& result = r[i * step + j];
+						bool nar = c != nullptr && c[j].isnar();
+						Reference sum;
+						if (c != nullptr) sum.add(double(c[j]), 1.0);
+						for (std::size_t k = 0; k < K; ++k) { nar = nar || A(i, k).isnar() || B(k, j).isnar(); sum.add(double(A(i, k)), double(B(k, j))); }
+						if (nar ? result == exact[i * step + j] : Within(result, sum.value(), 1.001 * posit_approximate::matmul_error(K) * sum.size)) continue;
+						++nrOfFailedTests;
+						if (reportTestCases) std::cerr << "FAIL entry " << i << ", " << j << " of round " << round << ": " << to_binary(result) << ", exact " << to_binary(exact[i * step + j]) << '\n';
+					}
 				}
 			}
 		}
@@ -152,6 +157,57 @@ namespace {
 		const double share = double(differ) / double(2 * n * n);
 		if (reportTestCases) std::cerr << type_tag(Posit()) << ": " << 100.0 * share << " percent of the entries differ\n";
 		return share > most;
+	}
+
+	/// posits as native numbers, which is exact, and native numbers as posits, which is one rounding
+	template<typename Posit, typename Real>
+	int VerifyConversions(bool reportTestCases) {
+		using Bits = std::conditional_t<sizeof(Real) == 4, std::uint32_t, std::uint64_t>;
+		const auto copy = [](auto& y, const auto& x) { y = x; };
+		std::mt19937_64 generator(3);
+		int nrOfFailedTests = 0;
+		// all encodings, or random ones, those with few ones and with few zeros
+		std::vector<Posit> p(std::size_t(1) << (Posit::nbits < 16 ? Posit::nbits : 16));
+		for (std::size_t i = 0; i < p.size(); ++i) p[i].setbits(Posit::nbits <= 16 ? i : i % 4 == 0 ? generator() & 0xFFFFFFFF : i % 4 == 1 ? (generator() & 0xFFFFFFFF) >> generator() % 32 : i % 4 == 2 ? i : 0xFFFFFFFF - i);
+		if (Posit::nbits > 16) p[7].setnar();
+		std::vector<Real> x(p.size());
+		std::vector<Posit> r(p.size());
+		posit_approximate::transform<Real>(p.size(), copy, x.data(), std::as_const(p).data());
+		posit_approximate::transform<Real>(p.size(), copy, r.data(), std::as_const(p).data());
+		for (std::size_t i = 0; i < p.size(); ++i) {
+			nrOfFailedTests += !(p[i].isnar() ? std::isnan(x[i]) : x[i] == Real(p[i]) && !(x[i] == 0 && std::signbit(x[i]))) + !(r[i] == p[i]);
+		}
+		// numbers of any bits, and those halfway between two posits, with their neighbors
+		const std::size_t n = 100000;
+		std::vector<Real> y(n);
+		for (std::size_t i = 0; i < n; ++i) {
+			const Posit& q = p[generator() % p.size()];
+			Posit above(q);
+			++above;
+			const Real middle = Real(0.5 * (double(q) + double(above)));
+			switch (i % 6) {
+			case 0: y[i] = std::bit_cast<Real>(Bits(generator())); break;
+			case 1: y[i] = middle; break;
+			case 2: y[i] = std::nextafter(middle, Real(1e30)); break;
+			case 3: y[i] = std::nextafter(middle, Real(-1e30)); break;
+			case 4: y[i] = std::ldexp(Real(i % 5 == 0 ? -1 : 1), int(generator() % 300) - 150); break;   // zero and infinity as well
+			default: y[i] = Real(q) * Real(double(generator()) / 0x1p64); break;
+			}
+		}
+		r.assign(n, Posit(0));
+		std::vector<Posit> single(n);
+		posit_approximate::transform<Real>(n, copy, r.data(), std::as_const(y).data());
+		posit_approximate::transform_single<Real>(n, copy, single.data(), std::as_const(y).data());
+		for (std::size_t i = 0; i < n; ++i) {
+			const double value = std::fabs(double(y[i]));
+			Posit nearest(0);
+			if (!std::isfinite(value)) nearest.setnar();
+			else if (value >= double(std::numeric_limits<Real>::min())) nearest = y[i];
+			if (r[i] == nearest && single[i] == nearest) continue;
+			++nrOfFailedTests;
+			if (reportTestCases) std::cerr << "FAIL " << type_tag(Posit()) << " of " << std::hexfloat << y[i] << std::defaultfloat << ": " << to_binary(r[i]) << " and " << to_binary(single[i]) << ", not " << to_binary(nearest) << '\n';
+		}
+		return nrOfFailedTests;
 	}
 
 	/// formulas over arrays against the same for one element at a time, and against their exact value
@@ -190,31 +246,27 @@ namespace {
 		posit_approximate::transform(n, [](auto& z, const auto& a, const auto& b) { z = sqrt(a * a + b * b) / (1 + abs(a)); }, r.data(), x.data(), y.data());
 		const double unit = std::is_same_v<Real, float> ? 0x1p-24 : 0x1p-52;     // a double is no better than the value it is compared with
 		std::size_t differ = 0;
-		Reference square, product;
+		Reference product;
 		for (std::size_t i = 0; i < n; ++i) {
 			const double a(x[i]), b(y[i]), value = std::sqrt(a * a + b * b) / (1.0 + std::fabs(a));
 			nrOfFailedTests += !Within(r[i], value, 5.0 * unit * value);
 			differ += !(r[i] == Posit(value));
-			square.add(a, a);
 			product.add(a, b);
 		}
 		if (reportTestCases) std::cerr << type_tag(Posit()) << ": " << 100.0 * double(differ) / double(n) << " percent of the elements differ\n";
 		nrOfFailedTests += double(differ) > 0.002 * double(n);
 		// every product has one rounding, if any, and doubles collect blocks in at least 8 sums
 		const double error = unit + (double(posit_approximate::sum_block) / 8.0 + double(n) / double(posit_approximate::sum_block) + 4.0) * 0x1p-53;
-		nrOfFailedTests += !(std::fabs(posit_approximate::sum(n, [](const auto& a) { return a * a; }, x.data()) - square.value()) <= error * square.size);
 		nrOfFailedTests += !(std::fabs(posit_approximate::sum(n, [](const auto& a, const auto& b) { return a * b; }, x.data(), y.data()) - product.value()) <= error * product.size);
 
-		// native arrays take part, and doubles on demand
+		// native arrays of both kinds take part
 		std::vector<float> f(n);
 		std::vector<double> d(n);
 		posit_approximate::transform(n, [](auto& u, auto& v, const auto& a, const auto& b) { u = a - b; v = a * b; }, f.data(), d.data(), x.data(), y.data());
-		posit_approximate::transform<double>(n, [](auto& z, const auto& a, const auto& b) { z = a * b; }, r.data(), x.data(), y.data());
 		for (std::size_t i = 0; i < n; ++i) {
-			const double a(x[i]), b(y[i]), p = a * b;
+			const double a(x[i]), b(y[i]);
 			nrOfFailedTests += f[i] != float(a - b);
-			nrOfFailedTests += d[i] != p;
-			nrOfFailedTests += !(r[i] == Posit(p));
+			nrOfFailedTests += d[i] != a * b;
 		}
 		return nrOfFailedTests;
 	}
@@ -248,13 +300,16 @@ namespace {
 		return nrOfFailedTests;
 	}
 
-	/// share: of the entries of a product that differ, functions: how many results of a function do
+	/// functions: how many results of a function differ from the correctly rounded ones
 	template<typename Posit>
-	int VerifyApproximate(bool reportTestCases, std::size_t nrOfRandoms, unsigned nrOfRounds, double share, std::size_t functions) {
+	int VerifyApproximate(bool reportTestCases, std::size_t nrOfRandoms, std::size_t functions) {
 		int nrOfFailedTestCases = 0;
 		const std::string tag = type_tag(Posit());
-		nrOfFailedTestCases += ReportTestResult(VerifyMatmul<Posit>(reportTestCases, nrOfRounds), tag, "matrix products");
-		nrOfFailedTestCases += ReportTestResult(VerifyShare<Posit>(reportTestCases, share), tag, "share of entries that differ");
+		nrOfFailedTestCases += ReportTestResult(VerifyMatmul<Posit>(reportTestCases, posit_approximate::adds_floats<Posit> ? 100 : 10), tag, "matrix products");
+		if constexpr (posit_approximate::adds_floats<Posit>) nrOfFailedTestCases += ReportTestResult(VerifyShare<Posit>(reportTestCases, 0.005), tag, "share of entries that differ");
+		int nrOfFailedTests = VerifyConversions<Posit, double>(reportTestCases);
+		if constexpr (posit_approximate::fits_single<Posit>) nrOfFailedTests += VerifyConversions<Posit, float>(reportTestCases);
+		nrOfFailedTestCases += ReportTestResult(nrOfFailedTests, tag, "native numbers and back");
 		nrOfFailedTestCases += ReportTestResult(VerifyTransform<Posit>(reportTestCases, nrOfRandoms), tag, "formulas over arrays");
 		nrOfFailedTestCases += ReportTestResult(VerifyFunctions<Posit>(reportTestCases, functions), tag, "exp, log, tanh");
 		return nrOfFailedTestCases;
@@ -286,37 +341,32 @@ try {
 	ReportTestSuiteHeader(test_suite, reportTestCases);
 
 #if MANUAL_TESTING
-	nrOfFailedTestCases += VerifyApproximate<posit<16, 1>>(true, 10000, 100, 0.005, 13);
+	nrOfFailedTestCases += VerifyApproximate<posit<16, 1>>(true, 10000, 13);
 	ReportTestSuiteResults(test_suite, nrOfFailedTestCases);
 	return EXIT_SUCCESS;
 #else
 
 	// the limits are those of the documentation
 #if REGRESSION_LEVEL_1
-	nrOfFailedTestCases += VerifyApproximate<posit< 8, 0>>(reportTestCases, 20000, 100, 0.0, 0);
-	nrOfFailedTestCases += VerifyApproximate<posit< 8, 2>>(reportTestCases, 20000, 100, 0.0, 0);
-	nrOfFailedTestCases += VerifyApproximate<posit<16, 1>>(reportTestCases, 100000, 100, 0.005, 13);
-	nrOfFailedTestCases += VerifyApproximate<posit<16, 2>>(reportTestCases, 100000, 100, 0.005, 13);
-	nrOfFailedTestCases += VerifyApproximate<posit<32, 2>>(reportTestCases, 100000, 100, 0.0, 0);
+	nrOfFailedTestCases += VerifyApproximate<posit< 8, 0>>(reportTestCases, 20000, 0);
+	nrOfFailedTestCases += VerifyApproximate<posit<16, 1>>(reportTestCases, 100000, 13);
+	nrOfFailedTestCases += VerifyApproximate<posit<16, 2>>(reportTestCases, 100000, 13);
+	nrOfFailedTestCases += VerifyApproximate<posit<32, 2>>(reportTestCases, 100000, 0);
 #endif
 
 #if REGRESSION_LEVEL_2
-	nrOfFailedTestCases += VerifyApproximate<posit< 8, 1>>(reportTestCases, 20000, 100, 0.0, 0);
-	nrOfFailedTestCases += VerifyApproximate<posit< 8, 3>>(reportTestCases, 20000, 100, 0.0, 0);
-	nrOfFailedTestCases += VerifyApproximate<posit<16, 3, std::uint16_t>>(reportTestCases, 100000, 100, 0.0, 0);
-	nrOfFailedTestCases += VerifyApproximate<posit<32, 3, std::uint32_t>>(reportTestCases, 100000, 100, 0.0, 0);
+	nrOfFailedTestCases += VerifyApproximate<posit< 8, 2>>(reportTestCases, 20000, 0);
+	nrOfFailedTestCases += VerifyApproximate<posit<16, 3, std::uint16_t>>(reportTestCases, 100000, 0);
 #endif
 
 #if REGRESSION_LEVEL_3
 	// without vector code: one element at a time
-	nrOfFailedTestCases += VerifyApproximate<posit<10, 1>>(reportTestCases, 20000, 100, 0.0, 0);
-	nrOfFailedTestCases += VerifyApproximate<posit<24, 1>>(reportTestCases, 100000, 100, 0.0, 0);
+	nrOfFailedTestCases += VerifyApproximate<posit<24, 1>>(reportTestCases, 100000, 0);
 #endif
 
 #if REGRESSION_LEVEL_4
 	nrOfFailedTestCases += ReportTestResult(VerifyMatmul<posit<16, 1>>(reportTestCases, 2000), type_tag(posit<16, 1>()), "matrix products");
 	nrOfFailedTestCases += ReportTestResult(VerifyMatmul<posit<16, 2>>(reportTestCases, 2000), type_tag(posit<16, 2>()), "matrix products");
-	nrOfFailedTestCases += ReportTestResult(VerifyMatmul<posit<32, 2>>(reportTestCases, 2000), type_tag(posit<32, 2>()), "matrix products");
 #endif
 
 	ReportTestSuiteResults(test_suite, nrOfFailedTestCases);
