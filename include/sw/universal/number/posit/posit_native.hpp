@@ -25,8 +25,8 @@
 // The results are those of posit_word.hpp and posit_limbs.hpp, bit for bit: rounded once, to nearest, ties to even,
 // never to zero or NaR. For nbits <= 27 + es a double is precise enough that rounding to it first does no harm to +, -,
 // *, / and the square root: it has two bits more than twice the significant bits of a posit (Figueroa, When is double
-// rounding innocuous?, 1995). Beyond, and for fused operations, each operation checks for the one harmful case, a double
-// halfway between two posits that is not exact.
+// rounding innocuous?, 1995). To + and - it does no harm at all, see sums_round_once(). Beyond, and for fused operations,
+// each operation checks for the one harmful case, a double halfway between two posits that is not exact.
 //
 // Up to 8 bits a whole operation is one lookup: 64 kB hold all results of an addition. The first use of an operation
 // fills its table.
@@ -79,11 +79,41 @@ namespace sw { namespace universal { namespace posit_native {
 	template<unsigned nbits, unsigned es>
 	inline constexpr bool supported = (POSIT_NATIVE_ARITHMETIC != 0) && posit_word::supported<nbits, es> && nbits >= 3u && posit_word::max_scale<nbits, es> <= 480;
 
+	// whether std::fma is one instruction
+#if defined(__FMA__) || defined(__ARM_FEATURE_FMA)
+	inline constexpr bool fused_multiply_add = true;
+#else
+	inline constexpr bool fused_multiply_add = false;
+#endif
+
 	// the most significant bits a value has, the hidden bit included
 	template<unsigned nbits, unsigned es> inline constexpr int digits = (nbits > es + 3u) ? int(nbits - 2u - es) : 1;
 
 	// whether a double is precise enough for a sum, a quotient or a root that is rounded again, and for a product
 	template<unsigned nbits, unsigned es> inline constexpr bool narrow = 2 * digits<nbits, es> + 2 <= 53;
+
+	// A sum of two posits may be rounded to a double first, however many bits they have. Let s be the double nearest to
+	// x + y, |x| >= |y|, and e its exponent. The posits nearest to s and to x + y differ only if s is a point t where the
+	// nearest posit changes, and x + y = t + d with 0 < |d| <= 2^(e - 53). As t and x have no bits that low, y has them. But t
+	// is not a posit, hence not x: they are at least half a gap between posits apart, and y has to bridge that distance.
+	// So y has bits from half a gap down to 2^(e - 53), and far from 1 or far from x a posit does not have that many.
+	template<unsigned nbits, unsigned es>
+	constexpr bool sums_round_once() noexcept {
+		constexpr int limit = int(posit_word::max_scale<nbits, es>);
+		// the fraction bits of a posit between 2^v and 2^(v + 1), and the logarithm of the number that divides it
+		const auto fraction = [](int v) { const int k = v >> es; return int(nbits) - 3 - int(es) - (k ^ (k >> 31)); };
+		const auto unit     = [&](int v) { return v - (fraction(v) > 0 ? fraction(v) : 0); };
+		for (int e = -limit; e <= limit; ++e) {
+			const int half = e - (fraction(e) >= 0 ? fraction(e) + 1 : 0);        // 2^half divides t
+			for (int x = e - 1; x <= e + 1; ++x) {                                 // the exponent of x: beyond, s is exact (Sterbenz)
+				if (x < -limit || x > limit) continue;
+				const int gap      = (half < unit(x)) ? half : unit(x);        // |t - x| >= 2^gap, so |y| > 2^(gap - 1)
+				const int smallest = (gap - 1 > -limit) ? gap - 1 : -limit;    // larger ones are divided by larger numbers
+				if (unit(smallest) <= e - 53) return false;
+			}
+		}
+		return true;
+	}
 
 	template<unsigned nbits> inline constexpr code mask = code(posit_word::mask<nbits>);
 	template<unsigned nbits> inline constexpr code nar  = code(posit_word::nar<nbits>);
@@ -229,6 +259,18 @@ namespace sw { namespace universal { namespace posit_native {
 		return std::bit_cast<double>(((error > 0.0) == (s > 0.0)) ? bits + 1u : bits - 1u);
 	}
 
+	// a quotient and a root, with what they lost left in the last bit: their remainders are doubles
+	POSIT_NATIVE_INLINE double jammed_quotient(double x, double y) noexcept {
+		const double s = x / y;
+		if (!(std::fabs(s) <= DBL_MAX)) return std::bit_cast<double>(quiet_nan);
+		const double rest = std::fma(-s, y, x);
+		return jammed(s, (y < 0.0) ? -rest : rest);
+	}
+	POSIT_NATIVE_INLINE double jammed_root(double x) noexcept {
+		const double s = root(x);
+		return jammed(s, std::fma(-s, s, x));
+	}
+
 	// half the spacing at an addend: 2^52 steps are the power of two below it
 	POSIT_NATIVE_INLINE double half_step(double addend) noexcept {
 #if defined(__SSE2__) || defined(_M_X64)
@@ -255,16 +297,13 @@ namespace sw { namespace universal { namespace posit_native {
 	// any operands
 	template<operation op, unsigned nbits, unsigned es>
 	POSIT_NATIVE_COLD code complete(code a, code b) noexcept {
-		if constexpr (narrow<nbits, es> || op == operation::add || op == operation::sub) {
+		if constexpr (narrow<nbits, es> || op == operation::add || op == operation::sub || (op == operation::div && fused_multiply_add)) {
 			const double x = value<nbits, es>(a);
 			const double y = (op == operation::sub) ? -value<nbits, es>(b) : value<nbits, es>(b);
 			double s;
 			if constexpr (op == operation::mul) s = x * y;
-			else if constexpr (op == operation::div) s = x / y;
-			else {
-				s = x + y;
-				if constexpr (!narrow<nbits, es>) s = jammed(s, sum_error(x, y, s));
-			}
+			else if constexpr (op == operation::div) s = narrow<nbits, es> ? x / y : jammed_quotient(x, y);
+			else s = x + y;
 			return encode<nbits, es>(s);
 		}
 		else if constexpr (op == operation::mul) return code(posit_word::mul<nbits, es>(a, b));
@@ -281,23 +320,16 @@ namespace sw { namespace universal { namespace posit_native {
 		else s = x + y;
 		const double addend = addend_of(rounding<nbits, es>.addend, s);
 		double t = s + addend;
-		if constexpr (narrow<nbits, es>) {
+		if constexpr (narrow<nbits, es> || op == operation::add || op == operation::sub) {
+			static_assert(narrow<nbits, es> || sums_round_once<nbits, es>());
 			if (t != t) [[unlikely]] return complete<op, nbits, es>(a, b);
 		}
-		else if constexpr (op == operation::mul) {
-#if defined(__FMA__) || defined(__ARM_FEATURE_FMA)
+		else if constexpr (op == operation::mul && fused_multiply_add) {
 			t = std::fma(x, y, addend);      // the exact product, rounded once
 			if (t != t) [[unlikely]] return complete<op, nbits, es>(a, b);
-#else
-			if (!(std::fabs(s - (t - addend)) < half_step(addend))) [[unlikely]] return complete<op, nbits, es>(a, b);
-#endif
-		}
-		else if constexpr (op == operation::div) {
-			if (!(std::fabs(s - (t - addend)) < half_step(addend))) [[unlikely]] return complete<op, nbits, es>(a, b);
 		}
 		else {
-			// what s and the rounding lost together. The error of s is not less than 2^-30 of half a step
-			if (!(std::fabs((s - (t - addend)) + sum_error(x, y, s)) <= half_step(addend))) [[unlikely]] return complete<op, nbits, es>(a, b);
+			if (!(std::fabs(s - (t - addend)) < half_step(addend))) [[unlikely]] return complete<op, nbits, es>(a, b);
 		}
 		return encoding_in<nbits>(t);
 	}
@@ -338,6 +370,7 @@ namespace sw { namespace universal { namespace posit_native {
 	template<unsigned nbits, unsigned es>
 	POSIT_NATIVE_COLD code complete_sqrt(code a) noexcept {
 		if constexpr (narrow<nbits, es>) return encode<nbits, es>(root(value<nbits, es>(a)));
+		else if constexpr (fused_multiply_add) return encode<nbits, es>(jammed_root(value<nbits, es>(a)));
 		else return code(posit_word::sqrt<nbits, es>(a));
 	}
 	template<unsigned nbits, unsigned es>
@@ -354,11 +387,7 @@ namespace sw { namespace universal { namespace posit_native {
 
 	// whether fused operations are served: where a product of two values is a double, or its error is one operation away
 	template<unsigned nbits, unsigned es>
-#if defined(__FMA__) || defined(__ARM_FEATURE_FMA)
-	inline constexpr bool fused = supported<nbits, es>;
-#else
-	inline constexpr bool fused = supported<nbits, es> && narrow<nbits, es>;
-#endif
+	inline constexpr bool fused = supported<nbits, es> && (narrow<nbits, es> || fused_multiply_add);
 
 	// p + q rounded once, for doubles p and q, or for p + lost + q with |lost| <= 2^-53 |p|. NaN where that takes care
 	template<unsigned nbits, unsigned es, bool exact>
