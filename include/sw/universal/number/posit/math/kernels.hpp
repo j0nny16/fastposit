@@ -25,7 +25,8 @@
 // interval, and has the posit if they agree. Otherwise it goes on to the next level, and at last to efloat. A result
 // that a posit cannot hold is larger than maxpos or smaller than minpos in magnitude, with the right sign. NaN stands
 // for NaR, and for arguments that a kernel leaves to others. Arguments have at most 30 significant bits and are smaller
-// than 2^481. No kernel needs a fused product, and none is wrong with one.
+// than 2^481. No kernel for doubles needs a fused product, and none is wrong with one. Those for floats need them, and
+// take posits of at most 16 bits up to 2^56.
 //
 // The polynomials are minimax for the relative error of the result, found with the Remez algorithm.
 #include <bit>
@@ -37,8 +38,10 @@ namespace sw { namespace universal { namespace posit_functions { namespace POSIT
 	struct kernels {
 		using V = typename L::V;
 
-		// adding this to a number below 2^51 rounds it to an integer, which is then in the lowest bits of the sum
-		static constexpr double shift = 0x1.8p52;
+		static constexpr bool floats = level == precision::single;
+
+		// adding this to a much smaller number rounds it to an integer, which is then in the lowest bits of the sum
+		static constexpr double shift = floats ? 0x1.8p23 : 0x1.8p52;
 		static constexpr double ln2 = 0x1.62e42fefa39efp-1, log2e = 0x1.71547652b82fep+0;
 
 		// c[first] + c[first + 1] x + ... with p[i] = x^(2^i): halves that do not wait for each other
@@ -61,7 +64,7 @@ namespace sw { namespace universal { namespace posit_functions { namespace POSIT
 		}
 		template<std::size_t a, std::size_t b, std::size_t c>
 		POSIT_KERNEL V polynomial(V x, const double (&coarse)[a], const double (&quick)[b], const double (&fine)[c]) noexcept {
-			if constexpr (level == precision::coarse) return polynomial(x, coarse);
+			if constexpr (level <= precision::coarse) return polynomial(x, coarse);
 			else if constexpr (level == precision::quick) return polynomial(x, quick);
 			else return polynomial(x, fine);
 		}
@@ -102,35 +105,39 @@ namespace sw { namespace universal { namespace posit_functions { namespace POSIT
 			k = L::fma(x, L::set(log2e * L::steps), L::set(shift));
 			const V n = k - L::set(shift);
 			// one constant for ln(2) is off by 2^-45 at most here. Or 36 bits of it, whose product with n is exact, and the
-			// next 53
-			if constexpr (level != precision::fine) return L::fnma(n, L::set(ln2 / L::steps), x);
+			// next 53. Or for floats 24 bits and the next
+			if constexpr (floats) return L::fnma(n, L::set(-0x1.05c61p-29 / L::steps), L::fnma(n, L::set(0x1.62e43p-1 / L::steps), x));
+			else if constexpr (level != precision::fine) return L::fnma(n, L::set(ln2 / L::steps), x);
 			else return L::fnma(n, L::set(0x1.cf79abc9e3b3ap-40 / L::steps), L::fnma(n, L::set(0x1.62e42fefap-1 / L::steps), x));
 		}
-		// The bounds on the arguments: 2^490 is past every maxpos served here, and far from the limits of a double
+		// Bounds on the arguments, so that the results stay below 2^490: past every maxpos served here, and far from the
+		// limits of a double. For floats 2^99, with the same properties
+		static constexpr double natural = floats ? 68.6 : 339.0, binary = floats ? 99.0 : 489.0, decimal = floats ? 29.8 : 147.0;
 
 		POSIT_KERNEL V exp(V x) noexcept {
 			V k;
-			const V q = small_expm1(minus_ln2(held(x, -339.0, 339.0), k)), p = L::power(k);
+			const V q = small_expm1(minus_ln2(held(x, -natural, natural), k)), p = L::power(k);
 			return L::fma(p, q, p);
 		}
 		POSIT_KERNEL V exp2(V x) noexcept {
-			x = held(x, -489.0, 489.0);
+			x = held(x, -binary, binary);
 			const V k = x + L::set(shift / L::steps);
 			const V q = small_expm1((x - (k - L::set(shift / L::steps))) * L::set(ln2)), p = L::power(k);
 			return L::fma(p, q, p);
 		}
 		POSIT_KERNEL V exp10(V x) noexcept {
-			x = held(x, -147.0, 147.0);
+			x = held(x, -decimal, decimal);
 			const V k = L::fma(x, L::set(0x1.a934f0979a371p+1 * L::steps), L::set(shift)), n = k - L::set(shift);
 			V r;
-			if constexpr (level != precision::fine) r = L::fnma(n, L::set(0x1.34413509f79ffp-2 / L::steps), x);
+			if constexpr (floats) r = L::fnma(n, L::set(-0x1.ec10cp-27 / L::steps), L::fnma(n, L::set(0x1.344136p-2 / L::steps), x));
+			else if constexpr (level != precision::fine) r = L::fnma(n, L::set(0x1.34413509f79ffp-2 / L::steps), x);
 			else r = L::fnma(n, L::set(-0x1.80433b83b532ap-44 / L::steps), L::fnma(n, L::set(0x1.34413509f8p-2 / L::steps), x));
 			const V q = small_expm1(r * L::set(0x1.26bb1bbb55516p+1)), p = L::power(k);
 			return L::fma(p, q, p);
 		}
 		POSIT_KERNEL V expm1(V x) noexcept {
 			V k;
-			const V q = precise_expm1(minus_ln2(held(x, -60.0, 339.0), k)), p = L::power(k);
+			const V q = precise_expm1(minus_ln2(held(x, -60.0, natural), k)), p = L::power(k);
 			return L::fma(p, q, p - L::set(1.0));
 		}
 		// with t = e^2x - 1. Beyond 25 the result is 1
@@ -228,11 +235,12 @@ namespace sw { namespace universal { namespace posit_functions { namespace POSIT
 
 		// Up to here two constants for pi reduce an argument exactly enough. For a coarse kernel one is enough: the
 		// posits it serves have 14 significant bits and stay 2^-18 away from multiples of pi / 2. Larger ones are NaN
-		static constexpr double limit = (level == precision::coarse) ? 512.0 : 8192.0;
+		static constexpr double limit = (level <= precision::coarse) ? 512.0 : 8192.0;
 		POSIT_KERNEL V reducible(V x, V y) noexcept { return L::if_less(L::abs(x), L::set(limit), y); }
 		// x - n pi, for n with one bit after the point at most
 		POSIT_KERNEL V minus_pi(V x, V n) noexcept {
-			if constexpr (level == precision::coarse) return L::fnma(n, L::set(0x1.921fb54442d18p+1), x);
+			if constexpr (floats) return L::fnma(n, L::set(-0x1.777a5cp-24), L::fnma(n, L::set(0x1.921fb6p+1), x));
+			else if constexpr (level == precision::coarse) return L::fnma(n, L::set(0x1.921fb54442d18p+1), x);
 			else return L::fnma(n, L::set(0x1.68c234c4c6629p-38), L::fnma(n, L::set(0x1.921fb5444p+1), x));
 		}
 

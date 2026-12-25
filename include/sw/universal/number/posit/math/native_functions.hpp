@@ -41,8 +41,9 @@ namespace sw { namespace universal { namespace posit_functions {
 		atan2, hypot, pow       // of two numbers
 	};
 
-	// how close a kernel comes to a function value: within 2^-correct_bits of it, relative
-	enum class precision { coarse, quick, fine };
+	// how close a kernel comes to a function value: within 2^-correct_bits of it, relative. Single is for floats, whose
+	// kernels are in batch/functions.hpp only
+	enum class precision { single, coarse, quick, fine };
 	template<precision level> inline constexpr int correct_bits = (level == precision::coarse) ? 24 : (level == precision::quick) ? 40 : 46;
 	template<int bits> inline constexpr double tolerance = 1.0 / double(word(1) << bits);
 
@@ -257,29 +258,35 @@ namespace sw { namespace universal { namespace posit_functions {
 	template<typename General, typename Posit, typename Exponent>
 	POSIT_NATIVE_COLD Posit complete_power(Posit x, Exponent y) { return General{}(x, y); }
 
+	// x^y to first<nbits>, or NaN. For x < 0 only an integer y gives a real number, and its last bit the sign
+	template<precision level, typename Exponent>
+	POSIT_NATIVE_INLINE double approximate_power(double x, Exponent y) noexcept {
+		const double w = static_cast<double>(y);
+		word sign = 0;
+		if constexpr (std::is_same_v<Exponent, int>) sign = one_double::bits(x) & (word(y & 1) << 63);
+		else if (x < 0.0) {
+			if (!(std::fabs(w) < 0x1p52)) [[unlikely]] return one_double::nan;
+			const std::int64_t n = std::int64_t(w);
+			if (double(n) != w) return one_double::nan;
+			sign = word(n) << 63;
+		}
+		return one_double::number(one_double::bits(approximate<function::pow, level>(std::fabs(x), w)) ^ sign);
+	}
+
 	/// x^y for a posit, an int or a double y
 	template<typename Posit, typename Exponent, typename General>
 	POSIT_NATIVE_INLINE Posit power(Posit x, Exponent y, General general) {
 		constexpr unsigned nbits = Posit::nbits, es = Posit::es;
 		if constexpr (!posit_native::supported<nbits, es>) return general(x, y);
 		else {
-			const double v = posit_native::to_double<nbits, es>(x.code());
-			double w;
-			if constexpr (std::is_same_v<Exponent, Posit>) w = posit_native::to_double<nbits, es>(y.code());
-			else w = static_cast<double>(y);
-			Posit r;
-			word sign = 0;
-			if constexpr (std::is_same_v<Exponent, int>) sign = one_double::bits(v) & (word(y & 1) << 63);
-			else if (v < 0.0) {     // only integers y give a real number, and their last bit the sign
-				if (!(std::fabs(w) < 0x1p52)) [[unlikely]] return complete_power<General>(x, y);
-				const std::int64_t n = std::int64_t(w);
-				if (double(n) != w) return r.setbits(posit_native::nar<nbits>);
-				sign = word(n) << 63;
-			}
 			constexpr precision level = first<nbits>;
-			const double size = approximate<function::pow, level>(std::fabs(v), w);
+			const double v = posit_native::to_double<nbits, es>(x.code());
+			double s;
+			if constexpr (std::is_same_v<Exponent, Posit>) s = approximate_power<level>(v, posit_native::to_double<nbits, es>(y.code()));
+			else s = approximate_power<level>(v, y);
 			code c = 0;
-			if (!decided<correct_bits<level>, nbits, es>(one_double::number(one_double::bits(size) ^ sign), c)) [[unlikely]] return complete_power<General>(x, y);
+			if (!decided<correct_bits<level>, nbits, es>(s, c)) [[unlikely]] return complete_power<General>(x, y);
+			Posit r;
 			return r.setbits(c);
 		}
 	}
@@ -320,6 +327,10 @@ namespace sw { namespace universal { namespace posit_functions {
 		}
 	}
 
+	/// the same for the value of a posit, or NaN: the integers next to a posit are posits, so there is nothing to round
+	template<direction d>
+	POSIT_NATIVE_INLINE double to_integer(double x) noexcept { return (std::fabs(x) < integers_from) ? integer<d>(x) : x; }
+
 	/// x without its integer part
 	template<typename Posit, typename General>
 	POSIT_NATIVE_INLINE Posit fraction(Posit x, General general) {
@@ -345,23 +356,102 @@ namespace sw { namespace universal { namespace posit_functions {
 		n -= over ? 1.0 : 0.0;
 		return r + (over ? y : 0.0);
 	}
-	/// x - n y with the integer n below x / y in magnitude, or for nearest the one next to it, the even one at ties
+	// x - n y with the integer n below x / y in magnitude, or for nearest the one next to it, the even one at ties. NaN
+	// where that takes more than one step
+	template<bool nearest>
+	POSIT_NATIVE_INLINE double exact_remainder(double x, double y) noexcept {
+		const double a = std::fabs(x), b = std::fabs(y);
+		if (!(a < b * one_step)) [[unlikely]] return one_double::nan;
+		double n, r = rest(a, b, n);
+		if constexpr (nearest) {
+			const double twice = r + r;
+			const bool odd = (std::int64_t(n) & 1) != 0;
+			r -= (twice > b || (twice == b && odd)) ? b : 0.0;
+		}
+		return (x < 0.0) ? -r : r;
+	}
+	/// that number as a posit
 	template<bool nearest, typename Posit, typename General>
 	POSIT_NATIVE_INLINE Posit remainder(Posit x, Posit y, General general) {
 		constexpr unsigned nbits = Posit::nbits, es = Posit::es;
 		if constexpr (!posit_native::supported<nbits, es>) return general(x, y);
 		else {
-			const double v = posit_native::to_double<nbits, es>(x.code()), a = std::fabs(v), b = std::fabs(posit_native::to_double<nbits, es>(y.code()));
-			if (!(a < b * one_step)) [[unlikely]] return general(x, y);
-			double n, r = rest(a, b, n);
-			if constexpr (nearest) {
-				const double twice = r + r;
-				const bool odd = (std::int64_t(n) & 1) != 0;
-				r -= (twice > b || (twice == b && odd)) ? b : 0.0;
-			}
+			const double r = exact_remainder<nearest>(posit_native::to_double<nbits, es>(x.code()), posit_native::to_double<nbits, es>(y.code()));
+			if (r != r) [[unlikely]] return general(x, y);
 			Posit z;
-			return z.setbits(posit_native::encode<nbits, es>((v < 0.0) ? -r : r));
+			return z.setbits(posit_native::encode<nbits, es>(r));
 		}
+	}
+
+	/////////////////////////////////////////////////////////////////////////////////
+	// functions from the values of posits to the values of posits, for unpacked.hpp: doubles, NaN for NaR. Nothing is
+	// encoded between two operations. General is the function of posits here
+
+	// Whether the posits with the exponent of y have fraction bits, or at least all exponent bits. They are a grid then, to
+	// which adding and subtracting an addend rounds. Further out they are powers of two; zero is there as well
+	template<unsigned nbits, unsigned es>
+	POSIT_NATIVE_INLINE bool on_grid(double y) noexcept {
+		constexpr word half = word(nbits - 2u - es) << es;      // so many exponents below 1, and from 1 on
+		return ((one_double::bits(y) >> 52) & 2047u) - (1023u - half) < 2u * half;
+	}
+	// decided() for the value of the posit instead of its encoding
+	template<int bits, unsigned nbits, unsigned es>
+	POSIT_NATIVE_INLINE bool decided_value(double y, double& r) noexcept {
+		const double addend = posit_native::addend_of(posit_native::rounding<nbits, es>.addend, y);
+		const double above  = one_double::fma(y, 1.0 + tolerance<bits>, addend);
+		const double below  = one_double::fma(y, 1.0 - tolerance<bits>, addend);
+		if (on_grid<nbits, es>(y)) [[likely]] r = above - addend;
+		else r = posit_native::to_double<nbits, es>(posit_native::encoding_in<nbits>(above));
+		return above == below;
+	}
+	template<typename Posit>
+	POSIT_NATIVE_INLINE Posit posit_of(double x) noexcept {
+		Posit p;
+		return p.setbits(posit_native::encode<Posit::nbits, Posit::es>(x));
+	}
+	template<typename Posit, typename General, typename... Number>
+	POSIT_NATIVE_COLD double complete_values(Number... x) {
+		return posit_native::to_double<Posit::nbits, Posit::es>(General{}(posit_of<Posit>(x)...).code());
+	}
+	template<typename Posit, typename General, typename Exponent>
+	POSIT_NATIVE_COLD double complete_power_values(double x, Exponent y) {
+		return posit_native::to_double<Posit::nbits, Posit::es>(General{}(posit_of<Posit>(x), y).code());
+	}
+
+	/// f(x), or f of two values
+	template<function f, typename Posit, typename General, typename... Number>
+	POSIT_NATIVE_INLINE double evaluate_values(General, double x, Number... y) {
+		constexpr unsigned nbits = Posit::nbits, es = Posit::es;
+		static_assert(posit_native::supported<nbits, es>);
+		if constexpr (!tables<nbits>) {
+			constexpr precision level = first<nbits>;
+			double r;
+			if (decided_value<correct_bits<level>, nbits, es>(approximate<f, level>(x, y...), r)) [[likely]] return r;
+		}
+		return complete_values<Posit, General>(x, y...);
+	}
+	/// x^y for the value of a posit, or an int y. General takes a posit and y
+	template<typename Posit, typename Exponent, typename General>
+	POSIT_NATIVE_INLINE double power_values(General, double x, Exponent y) {
+		constexpr unsigned nbits = Posit::nbits, es = Posit::es;
+		static_assert(posit_native::supported<nbits, es>);
+		constexpr precision level = first<nbits>;
+		double r;
+		if (decided_value<correct_bits<level>, nbits, es>(approximate_power<level>(x, y), r)) [[likely]] return r;
+		return complete_power_values<Posit, General>(x, y);
+	}
+	/// what remainder() above returns
+	template<bool nearest, typename Posit, typename General>
+	POSIT_NATIVE_INLINE double remainder_values(General, double x, double y) {
+		constexpr unsigned nbits = Posit::nbits, es = Posit::es;
+		static_assert(posit_native::supported<nbits, es>);
+		const double r = exact_remainder<nearest>(x, y);
+		if (r != r) [[unlikely]] return complete_values<Posit, General>(x, y);
+		if (on_grid<nbits, es>(r)) [[likely]] {
+			const double addend = posit_native::addend_of(posit_native::rounding<nbits, es>.addend, r);
+			return (r + addend) - addend;
+		}
+		return posit_native::to_double<nbits, es>(posit_native::encode<nbits, es>(r));
 	}
 
 }}} // namespace sw::universal::posit_functions
