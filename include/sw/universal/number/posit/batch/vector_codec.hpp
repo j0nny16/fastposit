@@ -297,6 +297,8 @@ namespace sw { namespace universal { namespace posit_batch {
 		POSIT_AVX2_INLINE static V fms(V a, V b, V c) noexcept { return _mm256_fmsub_ps(a, b, c); }
 		POSIT_AVX2_INLINE static V fnma(V a, V b, V c) noexcept { return _mm256_fnmadd_ps(a, b, c); }
 		POSIT_AVX2_INLINE static V flip(V a, V sign) noexcept { return _mm256_xor_ps(a, _mm256_and_ps(sign, _mm256_set1_ps(-0.0f))); }
+		// a mask of ones where two numbers differ; a NaN does not count
+		POSIT_AVX2_INLINE static __m256i differ(V a, V b) noexcept { return _mm256_castps_si256(_mm256_cmp_ps(a, b, _CMP_NEQ_OQ)); }
 		POSIT_AVX2_INLINE static V to_odd(V t, V e) noexcept {
 			const __m256i bits  = _mm256_castps_si256(t), one = _mm256_set1_epi32(1);
 			const __m256i even  = _mm256_sub_epi32(_mm256_and_si256(bits, one), one);
@@ -323,6 +325,7 @@ namespace sw { namespace universal { namespace posit_batch {
 		POSIT_AVX2_INLINE static V fms(V a, V b, V c) noexcept { return _mm256_fmsub_pd(a, b, c); }
 		POSIT_AVX2_INLINE static V fnma(V a, V b, V c) noexcept { return _mm256_fnmadd_pd(a, b, c); }
 		POSIT_AVX2_INLINE static V flip(V a, V sign) noexcept { return _mm256_xor_pd(a, _mm256_and_pd(sign, _mm256_set1_pd(-0.0))); }
+		POSIT_AVX2_INLINE static __m256i differ(V a, V b) noexcept { return _mm256_castpd_si256(_mm256_cmp_pd(a, b, _CMP_NEQ_OQ)); }
 		POSIT_AVX2_INLINE static V to_odd(V t, V e) noexcept {
 			const __m256i bits  = _mm256_castpd_si256(t), one = _mm256_set1_epi64x(1);
 			const __m256i even  = _mm256_sub_epi64(_mm256_and_si256(bits, one), one);

@@ -164,21 +164,33 @@ namespace sw { namespace universal { namespace posit_batch {
 			return Block::write(t);
 		}
 
+		using Spacing = spacing<nbits, es, L>;
 		template<typename Op, typename... X>
 		POSIT_AVX2_INLINE static two result(const X&... x) noexcept {
 			if constexpr (requires { Op::exact(x.v[0]...); }) return { { Op::exact(x.v[0]...), Op::exact(x.v[1]...) } };
+			else if constexpr (Op::quick) {
+				const V s0 = Op::nearly(x.v[0]...), s1 = Op::nearly(x.v[1]...);
+				const Spacing by = Spacing::of(s0, s1);
+				const auto t0 = Op::checked(s0, by.m[0]), t1 = Op::checked(s1, by.m[1]);
+				if (_mm256_movemask_epi8(by.outside | t0.doubt | t1.doubt) == 0) [[likely]] return { { L::sub(t0.t, by.m[0]), L::sub(t1.t, by.m[1]) } };
+				// the exact results are so close to s0 and s1 that m is good for them, too
+				return rounded<Op>(by, Op::native(x.v[0]...), Op::native(x.v[1]...), x...);
+			}
 			else {
 				const auto s0 = Op::native(x.v[0]...), s1 = Op::native(x.v[1]...);
-				const auto by = spacing<nbits, es, L>::of(s0.s, s1.s);
-				two t = { { L::sub(Op::rounded(s0, by.m[0], x.v[0]...), by.m[0]), L::sub(Op::rounded(s1, by.m[1], x.v[1]...), by.m[1]) } };
-				if (_mm256_movemask_epi8(by.outside) != 0) [[unlikely]] {
-					t.v[0] = Op::rounded(s0, Block::addend(s0.s), x.v[0]...);
-					t.v[1] = Op::rounded(s1, Block::addend(s1.s), x.v[1]...);
-					read_sums<nbits, es, L>(t.v);
-					t.v[0] = L::add(t.v[0], L::sub(s0.s, s0.s)); t.v[1] = L::add(t.v[1], L::sub(s1.s, s1.s));     // NaN for infinities and NaN
-				}
-				return t;
+				return rounded<Op>(Spacing::of(s0.s, s1.s), s0, s1, x...);
 			}
+		}
+		template<typename Op, typename... X>
+		POSIT_AVX2_INLINE static two rounded(const Spacing& by, const native_result<L>& s0, const native_result<L>& s1, const X&... x) noexcept {
+			two t = { { L::sub(Op::rounded(s0, by.m[0], x.v[0]...), by.m[0]), L::sub(Op::rounded(s1, by.m[1], x.v[1]...), by.m[1]) } };
+			if (_mm256_movemask_epi8(by.outside) != 0) [[unlikely]] {
+				t.v[0] = Op::rounded(s0, Block::addend(s0.s), x.v[0]...);
+				t.v[1] = Op::rounded(s1, Block::addend(s1.s), x.v[1]...);
+				read_sums<nbits, es, L>(t.v);
+				t.v[0] = L::add(t.v[0], L::sub(s0.s, s0.s)); t.v[1] = L::add(t.v[1], L::sub(s1.s, s1.s));     // NaN for infinities and NaN
+			}
+			return t;
 		}
 	};
 

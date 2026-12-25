@@ -52,8 +52,8 @@ namespace sw { namespace universal { namespace posit_batch {
 	/// What a block holds:
 	///   value      the values, and some number for NaR
 	///   or_nan     the values, and NaN for NaR
-	///   positive   the magnitudes, with zero read as minpos. That is a number to divide by, and the sign of the encoding,
-	///              which the result needs anyway, makes a zero of it again
+	///   positive   the magnitudes, and some number for zero, too. The sign of the encoding, which the result needs anyway,
+	///              makes a zero of it again
 	enum class reading { value, or_nan, positive };
 
 	template<unsigned es>
@@ -70,7 +70,9 @@ namespace sw { namespace universal { namespace posit_batch {
 		const __m256i half = _mm256_set1_epi16(1 << 14), upper = _mm256_set1_epi32(int(0xFFFF0000u));
 		const __m256i m = _mm256_abs_epi16(x), w = _mm256_sub_epi16(m, half);
 		__m256i z = _mm256_sub_epi16(half, _mm256_abs_epi16(w));
-		if constexpr (how == reading::positive) z = _mm256_max_epi16(z, _mm256_set1_epi16(1));
+		// For es = 2 zero would read as 2^-116. A quotient of that has a subnormal remainder, which costs more than a hundred
+		// cycles. So it reads as minpos
+		if constexpr (how == reading::positive && es == 2u) z = _mm256_max_epi16(z, _mm256_set1_epi16(1));
 		const __m256i z0 = _mm256_slli_epi32(z, 16), z1 = _mm256_and_si256(z, upper);
 		const __m256i top = _mm256_set1_epi32(int(top_of_floats<es>));
 		const __m256i d0 = _mm256_sub_epi32(top, times_two_to_es<es>(_mm256_castps_si256(_mm256_cvtepi32_ps(z0))));
@@ -104,9 +106,10 @@ namespace sw { namespace universal { namespace posit_batch {
 		POSIT_AVX2_INLINE static __m256i size(__m256i x) noexcept { return _mm256_abs_epi16(x); }
 		POSIT_AVX2_INLINE static __m256i sign(__m256i r, __m256i x) noexcept { return _mm256_sign_epi16(r, x); }      // r, -r or 0
 		POSIT_AVX2_INLINE static __m256i zeros(__m256i x) noexcept { return _mm256_cmpeq_epi16(x, _mm256_setzero_si256()); }
-		// r, with NaR where a lane of bad is negative
+		// whether a lane is negative, and r, with NaR where one is
+		POSIT_AVX2_INLINE static bool any(__m256i bad) noexcept { return (unsigned(_mm256_movemask_epi8(bad)) & 0xAAAAAAAAu) != 0u; }
 		POSIT_AVX2_INLINE static __m256i nar_if(__m256i r, __m256i bad) noexcept {
-			if ((unsigned(_mm256_movemask_epi8(bad)) & 0xAAAAAAAAu) != 0u) [[unlikely]] {
+			if (any(bad)) [[unlikely]] {
 				const __m256i all = _mm256_srai_epi16(bad, 15);
 				r = _mm256_or_si256(_mm256_andnot_si256(all, r), _mm256_slli_epi16(all, 15));
 			}
@@ -163,8 +166,7 @@ namespace sw { namespace universal { namespace posit_batch {
 		POSIT_AVX2_INLINE static V addend(V s) noexcept { return addend_of<32u, es>(s); }
 		template<reading how>
 		POSIT_AVX2_INLINE static block read(__m256i x) noexcept {
-			__m256i m = size(x);
-			if constexpr (how == reading::positive) m = _mm256_max_epu32(m, _mm256_set1_epi32(1));
+			const __m256i m = size(x);
 			double_halves d = read_words<es, how != reading::positive>(m);
 			if constexpr (how != reading::positive) d.upper = _mm256_or_si256(d.upper, _mm256_and_si256(x, _mm256_set1_epi32(int(0x80000000u))));
 			if constexpr (how == reading::or_nan) {
@@ -178,8 +180,9 @@ namespace sw { namespace universal { namespace posit_batch {
 		POSIT_AVX2_INLINE static __m256i size(__m256i x) noexcept { return _mm256_abs_epi32(x); }
 		POSIT_AVX2_INLINE static __m256i sign(__m256i r, __m256i x) noexcept { return _mm256_sign_epi32(r, x); }
 		POSIT_AVX2_INLINE static __m256i zeros(__m256i x) noexcept { return _mm256_cmpeq_epi32(x, _mm256_setzero_si256()); }
+		POSIT_AVX2_INLINE static bool any(__m256i bad) noexcept { return _mm256_movemask_ps(_mm256_castsi256_ps(bad)) != 0; }
 		POSIT_AVX2_INLINE static __m256i nar_if(__m256i r, __m256i bad) noexcept {
-			if (_mm256_movemask_ps(_mm256_castsi256_ps(bad)) != 0) [[unlikely]] {
+			if (any(bad)) [[unlikely]] {
 				const __m256i all = _mm256_srai_epi32(bad, 31);
 				r = _mm256_or_si256(_mm256_andnot_si256(all, r), _mm256_slli_epi32(all, 31));
 			}
@@ -215,8 +218,9 @@ namespace sw { namespace universal { namespace posit_batch {
 		POSIT_AVX2_INLINE static __m256i size(__m256i x) noexcept { return _mm256_abs_epi8(x); }
 		POSIT_AVX2_INLINE static __m256i sign(__m256i r, __m256i x) noexcept { return _mm256_sign_epi8(r, x); }
 		POSIT_AVX2_INLINE static __m256i zeros(__m256i x) noexcept { return _mm256_cmpeq_epi8(x, _mm256_setzero_si256()); }
+		POSIT_AVX2_INLINE static bool any(__m256i bad) noexcept { return _mm256_movemask_epi8(bad) != 0; }
 		POSIT_AVX2_INLINE static __m256i nar_if(__m256i r, __m256i bad) noexcept {
-			if (_mm256_movemask_epi8(bad) != 0) [[unlikely]] {
+			if (any(bad)) [[unlikely]] {
 				const __m256i all = _mm256_cmpgt_epi8(_mm256_setzero_si256(), bad);
 				r = _mm256_or_si256(_mm256_andnot_si256(all, r), _mm256_and_si256(all, _mm256_set1_epi8(-128)));
 			}

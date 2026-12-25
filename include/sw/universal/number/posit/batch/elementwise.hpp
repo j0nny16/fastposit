@@ -12,7 +12,9 @@
 //     Then the smaller operand reaches from half a posit's last digit down below the last bit of the native number, and
 //     a posit so far from the larger one has fewer digits.
 //   - Products are rounded once, by fma(a, b, addend).
-//   - Quotients, roots and fused sums know what they lack, and are rounded to odd first.
+//   - Quotients and roots know what they lack, and are rounded to odd first.
+//   - So are fused sums, but to know what they lack takes long. Before that, both ends of the interval that holds the exact sum
+//     are rounded to posits. Only where these differ, next to a tie, is the rest needed.
 // 8 bits have the results of all pairs in tables (posit_native.hpp). The results are those of the scalar operators, bit for bit,
 // NaR included.
 //
@@ -35,29 +37,49 @@ namespace sw { namespace universal { namespace posit_batch {
 	/// a native result s of an operation whose exact result is s + rest, up to the sign and whether it is 0
 	template<typename L>
 	struct native_result { typename L::V s, rest; };
+	/// a sum with an addend, and ones in the lanes where it may be off
+	template<typename L>
+	struct checked_sum { typename L::V t; __m256i doubt; };
 
 	// Every operation has
 	//   how      how it reads its operands
 	//   native   one vector of each operand to a native result, whose exponent decides what to add to it
 	//   rounded  that sum, rounded as if the native result were exact
-	//   finish   the encodings of the sums, with the signs and NaR that follow from the encodings of the operands
+	//   bad      negative lanes where the result is NaR, by the encodings of the operands
+	// and a quick one also has
+	//   nearly   a native number close to the result
+	//   checked  the sum of that and its addend. Without doubt it is the one of above
 	template<unsigned nbits, unsigned es>
 	struct operations {
 		using Block = block<nbits, es>;
 		using L = typename Block::L;
 		using V = typename Block::V;
+		using Real = typename L::Real;
 		using Native = native_result<L>;
+		using Checked = checked_sum<L>;
 		using operation = posit_native::operation;
 
 		// whether every product of two values is a native number, and whether quotients and roots are so far from a tie
 		// that their rounding error does not matter
-		static constexpr int  bits = std::numeric_limits<typename L::Real>::digits;
+		static constexpr int  bits = std::numeric_limits<Real>::digits;
 		static constexpr bool exact_products = 2 * posit_native::digits<nbits, es> <= bits;
 		static constexpr bool narrow         = 2 * posit_native::digits<nbits, es> + 2 <= bits;
 
+		// The exact result differs from s by at most halves * 2^-bits * |s|; half a unit in the last place of s is no more than
+		// 2^-bits * |s|. So it lies between the two products here (1 + 2^-bits is no native number, hence the 1 more). Rounding
+		// keeps the order: if the sums with both ends are the same, so is the sum with everything between them
+		template<int halves>
+		POSIT_AVX2_INLINE static Checked between(V s, V addend) noexcept {
+			static constexpr Real half = std::numeric_limits<Real>::epsilon() / 2, less = 1 - halves * half, more = 1 + (halves + 1) * half;
+			const V t = L::fma(s, L::all(&less), addend);
+			return { t, L::differ(t, L::fma(s, L::all(&more), addend)) };
+		}
+		template<typename... X>
+		POSIT_AVX2_INLINE static __m256i any_nar(const X&... x) noexcept { return (Block::size(x) | ...); }
+
 		template<operation op, reading operands = (op == operation::add || op == operation::sub) ? reading::value : reading::positive>
 		struct arithmetic {
-			static constexpr bool sum = op == operation::add || op == operation::sub;
+			static constexpr bool sum = op == operation::add || op == operation::sub, quick = false;
 			static constexpr reading how = operands;
 			POSIT_AVX2_INLINE static Native native(V a, V b) noexcept {
 				if constexpr (op == operation::add) return { L::add(a, b), a };
@@ -73,22 +95,23 @@ namespace sw { namespace universal { namespace posit_batch {
 				else if constexpr (sum || narrow) return L::add(x.s, addend);
 				else return L::add(to_odd(x.s, x.rest), addend);
 			}
-			POSIT_AVX2_INLINE static __m256i finish(__m256i r, __m256i a, __m256i b) noexcept {
-				__m256i bad = _mm256_or_si256(Block::size(a), Block::size(b));
-				if constexpr (!sum) r = Block::sign(Block::sign(r, a), b);
-				if constexpr (op == operation::div) bad = _mm256_or_si256(bad, Block::zeros(b));
-				return Block::nar_if(r, bad);
-			}
+			POSIT_AVX2_INLINE static __m256i bad(__m256i a, __m256i b) noexcept { return op == operation::div ? any_nar(a, b) | Block::zeros(b) : any_nar(a, b); }
 		};
 		struct sqrt {
+			static constexpr bool quick = false;
 			static constexpr reading how = reading::positive;
 			POSIT_AVX2_INLINE static Native native(V a) noexcept { const V q = L::sqrt(a); return { q, L::fnma(q, q, a) }; }
 			POSIT_AVX2_INLINE static V rounded(const Native& x, V addend, V) noexcept { return L::add(narrow ? x.s : to_odd(x.s, x.rest), addend); }
-			POSIT_AVX2_INLINE static __m256i finish(__m256i r, __m256i a) noexcept { return Block::nar_if(Block::sign(r, a), a); }
+			POSIT_AVX2_INLINE static __m256i bad(__m256i a) noexcept { return a; }
 		};
+		// sums of 8 bits are ties so often that a check does not pay
+		static constexpr bool fused_quickly = nbits > 8u;
 		/// a b + c
 		struct fma {
+			static constexpr bool quick = fused_quickly;
 			static constexpr reading how = reading::value;
+			POSIT_AVX2_INLINE static V nearly(V a, V b, V c) noexcept { return L::fma(a, b, c); }
+			POSIT_AVX2_INLINE static Checked checked(V s, V addend) noexcept { return between<1>(s, addend); }
 			POSIT_AVX2_INLINE static Native native(V a, V b, V c) noexcept {
 				V s = L::mul(a, b);
 				if constexpr (exact_products) { const V e = add_exactly<L>(s, c); return { s, e }; }
@@ -99,13 +122,21 @@ namespace sw { namespace universal { namespace posit_batch {
 				}
 			}
 			POSIT_AVX2_INLINE static V rounded(const Native& x, V addend, V, V, V) noexcept { return L::add(to_odd(x.s, toward(x.rest, x.s)), addend); }
-			POSIT_AVX2_INLINE static __m256i finish(__m256i r, __m256i a, __m256i b, __m256i c) noexcept {
-				return Block::nar_if(r, _mm256_or_si256(_mm256_or_si256(Block::size(a), Block::size(b)), Block::size(c)));
-			}
+			POSIT_AVX2_INLINE static __m256i bad(__m256i a, __m256i b, __m256i c) noexcept { return any_nar(a, b, c); }
 		};
 		/// a b + c d
 		struct fmma {
+			static constexpr bool quick = fused_quickly;
 			static constexpr reading how = reading::value;
+			// c d is rounded to p, a b + p to s, and then what p lacks is added. The last addition is off by half a unit, and s
+			// by another half if it is not exact. In that case a b + p has more digits than a native number, but none far below
+			// the last one of p, so |s| > 2^-8 |p|. What p lacks is then less than 2^-16 |s|: the result is almost s, and both
+			// halves together are less than 3 * 2^-bits times the result. Its sign is right, and it is 0 only for 0
+			POSIT_AVX2_INLINE static V nearly(V a, V b, V c, V d) noexcept {
+				const V p = L::mul(c, d), s = L::fma(a, b, p);
+				return exact_products ? s : L::add(s, L::fms(c, d, p));
+			}
+			POSIT_AVX2_INLINE static Checked checked(V s, V addend) noexcept { return between<exact_products ? 1 : 3>(s, addend); }
 			POSIT_AVX2_INLINE static Native native(V a, V b, V c, V d) noexcept {
 				V s = L::mul(a, b);
 				const V p = L::mul(c, d);
@@ -120,9 +151,7 @@ namespace sw { namespace universal { namespace posit_batch {
 				}
 			}
 			POSIT_AVX2_INLINE static V rounded(const Native& x, V addend, V, V, V, V) noexcept { return L::add(to_odd(x.s, toward(x.rest, x.s)), addend); }
-			POSIT_AVX2_INLINE static __m256i finish(__m256i r, __m256i a, __m256i b, __m256i c, __m256i d) noexcept {
-				return Block::nar_if(r, _mm256_or_si256(_mm256_or_si256(Block::size(a), Block::size(b)), _mm256_or_si256(Block::size(c), Block::size(d))));
-			}
+			POSIT_AVX2_INLINE static __m256i bad(__m256i a, __m256i b, __m256i c, __m256i d) noexcept { return any_nar(a, b, c, d); }
 		};
 	};
 
@@ -188,17 +217,41 @@ namespace sw { namespace universal { namespace posit_batch {
 		template<typename Posit> POSIT_AVX2_INLINE static known operand(const Posit& v) noexcept { return read(broadcast(v)); }
 
 	private:
-		template<std::size_t part, typename... Known>
-		POSIT_AVX2_INLINE static typename Block::V apply(const Known&... k) noexcept {
-			const auto x = Op::native(k.block.v[part]...);
-			return Op::rounded(x, Block::addend(x.s), k.block.v[part]...);
+		using V = typename Block::V;
+		// vector i of a block of sums with addends
+		template<std::size_t i, typename... Known>
+		POSIT_AVX2_INLINE static V sums(const Known&... k) noexcept {
+			const auto x = Op::native(k.block.v[i]...);
+			return Op::rounded(x, Block::addend(x.s), k.block.v[i]...);
 		}
-		template<std::size_t... part, typename... Known>
-		POSIT_AVX2_INLINE static __m256i compute(std::index_sequence<part...>, const Known&... k) noexcept {
-			const typename Block::V t[Block::parts] = { apply<part>(k...)... };
-			return Op::finish(Block::write(t), k.x...);
+		struct quick_sums { V t, addend; __m256i doubt; };
+		template<std::size_t i, typename... Known>
+		POSIT_AVX2_INLINE static quick_sums quickly(const Known&... k) noexcept {
+			const V s = Op::nearly(k.block.v[i]...), addend = Block::addend(s);
+			const auto x = Op::checked(s, addend);
+			return { x.t, addend, x.doubt };
+		}
+		// The exact result is so close to nearly() that the same addend is good for it, even on the other side of a power of two
+		template<std::size_t i, typename... Known>
+		POSIT_AVX2_INLINE static V again(const quick_sums& x, const Known&... k) noexcept { return Op::rounded(Op::native(k.block.v[i]...), x.addend, k.block.v[i]...); }
+
+		template<std::size_t... i, typename... Known>
+		POSIT_AVX2_INLINE static __m256i compute(std::index_sequence<i...>, const Known&... k) noexcept {
+			const __m256i bad = Op::bad(k.x...);
+			if constexpr (Op::quick) {
+				const quick_sums x[] = { quickly<i>(k...)... };
+				const __m256i r = Block::write({ x[i].t... }), doubt = (x[i].doubt | ...);
+				if (!Block::any(bad | doubt)) [[likely]] return r;
+				return Block::nar_if(Block::any(doubt) ? Block::write({ again<i>(x[i], k...)... }) : r, bad);
+			}
+			else {
+				__m256i r = Block::write({ sums<i>(k...)... });
+				if constexpr (Op::how == reading::positive) ((r = Block::sign(r, k.x)), ...);        // the signs of the operands, and 0
+				return Block::nar_if(r, bad);
+			}
 		}
 	};
+
 	// Eight bytes from a table, each in the lowest byte of 32 bits
 	POSIT_AVX2_INLINE __m256i look_up_bytes(const std::uint8_t* table, __m256i index) noexcept {
 		return _mm256_mask_i32gather_epi32(_mm256_setzero_si256(), reinterpret_cast<const int*>(table), index, complete_mask(), 1);
