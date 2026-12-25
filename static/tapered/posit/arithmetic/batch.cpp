@@ -50,6 +50,21 @@ namespace {
 		return nrOfFailedTests;
 	}
 
+	/// a conversion of an array against that of its elements
+	template<typename To, typename From>
+	int VerifyBatchConversion(const char* operation, const std::vector<From>& a, bool reportTestCases) {
+		int nrOfFailedTests = 0;
+		std::vector<To> r(a.size());
+		posit_batch::convert(a.size(), a.data(), r.data());
+		for (std::size_t i = 0; i < a.size(); ++i) {
+			const To reference(a[i]);
+			if (r[i] == reference || (r[i] != r[i] && reference != reference)) continue;
+			++nrOfFailedTests;
+			if (reportTestCases) std::cerr << "FAIL " << operation << " element " << i << ": " << r[i] << " instead of " << reference << '\n';
+		}
+		return nrOfFailedTests;
+	}
+
 	/// add, sub, mul, div, sqrt, fma, fmma and conversions of arrays against the scalar operators
 	template<typename Posit>
 	int VerifyBatchElementwise(bool reportTestCases, std::size_t nrOfRandoms) {
@@ -87,13 +102,20 @@ namespace {
 		check("a * scale + b * other", [&] { posit_batch::fmma(n, a.data(), scale, b.data(), other, r.data()); },
 		      [&](std::size_t i) { return fmma(a[i], scale, b[i], other); });
 
-		std::vector<float> f(n);
-		posit_batch::convert(n, a.data(), f.data());
+		nrOfFailedTests += VerifyBatchConversion<float>("to float", a, reportTestCases);
+		nrOfFailedTests += VerifyBatchConversion<double>("to double", a, reportTestCases);
+		nrOfFailedTests += VerifyBatchConversion<posit<8, 1>>("to posit<8,1>", a, reportTestCases);
+		nrOfFailedTests += VerifyBatchConversion<posit<16, 2>>("to posit<16,2>", a, reportTestCases);
+		nrOfFailedTests += VerifyBatchConversion<posit<32, 2>>("to posit<32,2>", a, reportTestCases);
+		// posits, numbers next to them, and numbers halfway between two of them
+		std::vector<double> d{ 0.0, -0.0, 1.0e-320, -1.0e-320, 1.0e300, -1.0e300, HUGE_VAL, -HUGE_VAL, std::nan(""), std::nan("1"), -std::nan("2") };
 		for (std::size_t i = 0; i < n; ++i) {
-			const float reference_value = float(a[i]);
-			if (!(f[i] == reference_value || (std::isnan(f[i]) && std::isnan(reference_value)))) ++nrOfFailedTests;
+			Posit next = a[i];
+			++next;
+			d.push_back(i % 2 == 0 ? (double(a[i]) + double(next)) / 2.0 : double(a[i]) * (1.0 + double(i % 5) * 1.0e-9));
 		}
-		check("from float", [&] { posit_batch::convert(n, f.data(), r.data()); }, [&](std::size_t i) { return Posit(f[i]); });
+		nrOfFailedTests += VerifyBatchConversion<Posit>("from double", d, reportTestCases);
+		nrOfFailedTests += VerifyBatchConversion<Posit>("from float", std::vector<float>(d.begin(), d.end()), reportTestCases);
 		// arrays shorter than a vector, and the end of longer ones
 		for (std::size_t length = 0; length < 40; ++length) {
 			const Posit guard(3);
