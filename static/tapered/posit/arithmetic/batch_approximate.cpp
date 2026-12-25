@@ -231,6 +231,16 @@ namespace {
 			const double s = posit_approximate::sum(n, term, x.data(), z.data()), t = posit_approximate::sum_single<Real>(n, term, x.data(), z.data());
 			nrOfFailedTests += !(s == t || (std::isnan(s) && std::isnan(t)));
 		};
+		// a NaR where single posits have one, also by a division by zero whose result is a divisor again
+		const auto divided = [one = Posit(1)](auto x, auto y, auto z) { return one / (x / y) + sqrt(z); };
+		const auto check_nar = [&](std::size_t n) {
+			const std::vector<Posit> x = Operands<Posit>(n, 7, true), y = Operands<Posit>(n, 8, true), z = Operands<Posit>(n, 9, true);
+			std::vector<Posit> r(n);
+			posit_approximate::transform(n, divided, r.data(), x.data(), y.data(), z.data());
+			for (std::size_t i = 0; i < n; ++i) nrOfFailedTests += r[i].isnar() != divided(x[i], y[i], z[i]).isnar();
+			nrOfFailedTests += !std::isnan(posit_approximate::sum(n, divided, x.data(), y.data(), z.data()));
+		};
+		check_nar(5000);
 		for (std::size_t n = 0; n < 70; ++n) check(n, n % 2 == 0);
 		for (std::size_t n : { std::size_t(4095), std::size_t(4097), nrOfRandoms }) check(n, false);
 

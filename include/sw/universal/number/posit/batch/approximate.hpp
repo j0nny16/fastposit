@@ -13,10 +13,10 @@
 //   sum         the sum of a formula over all elements of some arrays
 //   matmul      products of matrices of 16-bit posits, with sums in floats
 //
-// transform and matmul take the arguments of the functions of the same name in posit_batch, so a program changes from one
-// to the other by changing the namespace. The comment of each function says how much faster than the exact one it is, how
-// large its error is, and where it is safe to use. The times are cycles of one core of an Intel Core i7-13700H with AVX2,
-// for arrays in its first cache, built with gcc. The columns are the numbers of bits and of exponent bits of the posits.
+// transform and matmul take the arguments of the functions of the same name in posit_batch, so a program changes to them by
+// changing the namespace. The comment of each function says how much faster than the exact one it is, how large its error
+// is, and where it is safe to use. The times are cycles of one core of an Intel Core i7-13700H with AVX2, for arrays in its
+// first cache, built with gcc. The columns are the numbers of bits and of exponent bits of the posits.
 //
 // Posits of up to 16 bits compute in floats, whose 24 bits are at least 10 more than those posits have, others in doubles.
 // Single operations and functions such as exp are not here, as the exact ones for arrays take no longer.
@@ -162,15 +162,15 @@ namespace sw { namespace universal { namespace posit_approximate {
 	///     }, std::make_tuple(w, v), w, v, g);
 	///
 	/// f gets numbers that stand for several elements each. They have + - * / and the assignments, unary -, sqrt, fma, fmma, abs, min
-	/// and max, and select(x < y, a, b) for a condition. Constants are posits or native numbers. Native ones take less time, as
-	/// others are converted again and again. Arrays of float and double may take part.
+	/// and max, and select(x < y, a, b) for a condition, which the exact function has not. Constants are posits or native numbers.
+	/// Native ones take less time, as others are converted again and again. Arrays of float and double may take part.
 	///
 	///                                                 8,0     8,1     8,2    16,1    16,2    32,2
-	///     times as fast    x a + y                    1.1     0.8     0.7     1.2     1.2     1.3
+	///     times as fast    x a + y                    1.0     0.6     0.6     1.2     1.2     1.3
 	///                      sqrt(x x + y y)            1.5     1.2     1.1     1.6     1.6     2.0
-	///                      (x - a) b c + d            1.8     1.8     1.8     1.6     1.7     1.8
-	///                      a step of Adam             2.3     1.8     1.8     1.9     1.6     2.3
-	///     cycles per element of the step              5.8     5.7     5.7     7.3     7.2      12
+	///                      (x - a) b c + d            1.3     1.3     1.3     1.7     1.7     1.8
+	///                      a step of Adam             2.4     1.8     1.7     1.9     1.7     2.2
+	///     cycles per element of the step              6.0     5.9     5.8     7.5     7.2      12
 	///     results of the step that differ           100 %    15 %   8.6 %    26 %   7.6 %   8.4 %
 	///     their largest relative error, here         0.15     1.3    0.32  0.0037  0.0008  1.7e-8
 	///                      posit_batch::transform     2.2      38      41       1    0.22  4.4e-6
@@ -179,10 +179,12 @@ namespace sw { namespace universal { namespace posit_approximate {
 	/// nearest to the exact value of the formula, but for at most 1 of 1000 elements, which get its neighbor. That holds as long as f
 	/// does not subtract nearly equal numbers that it has rounded before.
 	///
-	/// For formulas of four operations or more. Shorter ones are as fast in posit_batch::transform. Safe wherever the formula is fine
-	/// in floats or doubles. Not where every rounding matters: to repeat the results of posit arithmetic, or to study it. A NaR
-	/// stays a NaR. A number past the range of the native type becomes NaR, or zero, where posits stop at maxpos and minpos:
-	/// the product of three of the largest posit<16, 2>.
+	/// So it is for formulas of four operations or more, and with 8 bits, whose exact operations are look-ups, of ten or more like the
+	/// step of Adam. Shorter ones are as fast in posit_batch::transform. Safe wherever the formula is fine in floats or doubles. Not
+	/// where every rounding matters: to repeat the results of posit arithmetic, or to study it.
+	///
+	/// A NaR stays a NaR, and a division by zero gives one. Comparisons with a NaR are false. A number past the range of the native
+	/// type becomes NaR, or zero, where posits stop at maxpos and minpos: the product of three of the largest posit<16, 2>.
 	template<typename F, typename Results, typename... T>
 	void transform(std::size_t n, F f, const Results& results, const T*... x) {
 		std::apply([&]<typename... R>(R*... r) {
@@ -267,9 +269,9 @@ namespace sw { namespace universal { namespace posit_approximate {
 	///
 	///                                                 8,0     8,1     8,2    16,1    16,2    32,2
 	///     times as fast    x y, with fdp()            1.4     1.4     1.4     1.3     1.3     1.1
-	///                      (x - a)^2                  2.6     2.5     2.5     2.7     2.7     3.4
-	///                      w (x - y)^2                1.9     1.8     1.6     1.9     1.9     2.1
-	///     cycles per term of the last one             1.8     1.8     1.8     2.7     2.7     4.4
+	///                      (x - a)^2                  2.3     2.3     2.4     2.7     2.7     3.4
+	///                      w (x - y)^2                1.9     1.7     1.6     1.9     1.9     2.1
+	///     cycles per term of the last one             1.9     1.8     1.9     2.7     2.7     4.4
 	///     its sums that differ, as posits               0       0    12 %   0.5 %   0.5 %   0.5 %
 	///     their largest relative error, here            0    5e-10   4e-10    3e-9    3e-9   7e-16
 	///

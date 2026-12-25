@@ -42,13 +42,14 @@ namespace sw { namespace universal { namespace posit_approximate {
 
 // The operations on numbers V and masks M. They read the same for one number and for vectors, but those for vectors
 // need a target attribute: gcc splits the vectors of a function without AVX in halves before it looks where the function
-// is used. For the same reason nothing but these functions touches a vector, and they take references
+// is used. For the same reason nothing but these functions touches a vector, and they take references.
+// An infinite quotient is NaN, as a division by zero is a NaR for all that follows
 #define POSIT_LANES_OPERATIONS(attribute, each)                                                                                    \
 		attribute static inline void set(V& r, Real x) noexcept { each(r.part[i] = x - real{};) }                                  \
 		attribute static inline void add(V& r, const V& a, const V& b) noexcept { each(r.part[i] = a.part[i] + b.part[i];) }        \
 		attribute static inline void sub(V& r, const V& a, const V& b) noexcept { each(r.part[i] = a.part[i] - b.part[i];) }        \
 		attribute static inline void mul(V& r, const V& a, const V& b) noexcept { each(real t = a.part[i] * b.part[i]; POSIT_LANES_ROUNDED(t); r.part[i] = t;) } \
-		attribute static inline void div(V& r, const V& a, const V& b) noexcept { each(r.part[i] = a.part[i] / b.part[i];) }        \
+		attribute static inline void div(V& r, const V& a, const V& b) noexcept { each(real t = a.part[i] / b.part[i]; r.part[i] = t + (t - t);) } \
 		attribute static inline void less(M& r, const V& a, const V& b) noexcept { each(r.part[i] = a.part[i] < b.part[i];) }       \
 		attribute static inline void less_equal(M& r, const V& a, const V& b) noexcept { each(r.part[i] = a.part[i] <= b.part[i];) } \
 		attribute static inline void equal(M& r, const V& a, const V& b) noexcept { each(r.part[i] = a.part[i] == b.part[i];) }     \
