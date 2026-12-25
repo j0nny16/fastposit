@@ -7,6 +7,7 @@
 // This file is part of the universal numbers project, which is released under an MIT Open Source license.
 #include <cstddef>
 #include <vector>
+#include <universal/number/posit/batch/integer_products.hpp>
 #include <universal/number/posit/batch/products.hpp>
 
 namespace sw { namespace universal { namespace posit_batch {
@@ -34,33 +35,39 @@ namespace sw { namespace universal { namespace posit_batch {
 					const bool by_rows = m.column_step == 1 || m.row_step != 1;
 					const std::size_t outer = by_rows ? height : width, inner = by_rows ? width : height;
 					const std::ptrdiff_t next = by_rows ? m.row_step : m.column_step, step = by_rows ? m.column_step : m.row_step;
-					std::vector<Posit> line(step == 1 ? 0u : inner);
-					extent range;
-					for (std::size_t i = 0; i < outer; ++i) {
-						const Posit* from = m.data + std::ptrdiff_t(i) * next;
-						if (step != 1) { for (std::size_t k = 0; k < inner; ++k) line[k] = from[std::ptrdiff_t(k) * step]; from = line.data(); }
-						range = join(range, extent_of(from, inner));
+					extent_finder<nbits, es, bt> found;
+					if (step == 1 && next == std::ptrdiff_t(inner)) found.add(m.data, outer * inner);
+					else {
+						std::vector<Posit> line(step == 1 ? 0u : inner);
+						for (std::size_t i = 0; i < outer; ++i) {
+							const Posit* from = m.data + std::ptrdiff_t(i) * next;
+							if (step != 1) { for (std::size_t k = 0; k < inner; ++k) line[k] = from[std::ptrdiff_t(k) * step]; from = line.data(); }
+							found.add(from, inner);
+						}
 					}
-					return range;
+					return found.range();
 				};
 				const extent range_a = range_of(a, rows, K), range_b = range_of(b, K, columns);
-				std::vector<std::ptrdiff_t> a_row(rows), a_column(K), b_row(columns), b_column(K), out_row(rows);
-				for (std::size_t i = 0; i < rows; ++i) { a_row[i] = std::ptrdiff_t(i * K); out_row[i] = std::ptrdiff_t(i * out_step); }
-				for (std::size_t k = 0; k < K; ++k) { a_column[k] = std::ptrdiff_t(k); b_column[k] = std::ptrdiff_t(k) * b.row_step; }
-				for (std::size_t j = 0; j < columns; ++j) b_row[j] = std::ptrdiff_t(j) * b.column_step;
+				buffer<std::ptrdiff_t, 64> a_row(rows), a_column(K), b_row(columns), b_column(K), out_row(rows);
+				const auto offsets = [](std::ptrdiff_t* to, std::size_t n, std::ptrdiff_t step) { for (std::size_t i = 0; i < n; ++i) to[i] = std::ptrdiff_t(i) * step; };
+				offsets(b_row.data(), columns, b.column_step);
+				offsets(b_column.data(), K, b.row_step);
+				offsets(out_row.data(), rows, std::ptrdiff_t(out_step));
+				std::size_t done = 0;                                  // columns
+				offsets(a_row.data(), rows, a.row_step);
+				offsets(a_column.data(), K, a.column_step);
+				if constexpr (nbits == 8u && es <= 2u) {
+					done = integer_multiply<es, bt, Posit>({ a.data, a_row.data(), a_column.data() }, range_a, rows, { b.data, b_row.data(), b_column.data() }, range_b, columns, K,
+						c, { out, out_row.data(), 1 });
+					if (done == columns) return;
+				}
+				const operand<Posit> A{ a.data, a_row.data(), a_column.data() }, B{ b.data, b_row.data() + done, b_column.data() };
+				const Posit* const rest_of_c = c != nullptr ? c + done : nullptr;
+				const destination<Posit> to{ out + done, out_row.data(), 1 };
 				const auto run = [&](auto real) {
 					using Real = decltype(real);
-					buffer<Real> x(rows * K);
-					std::vector<Posit> line(a.column_step == 1 ? 0u : K);
-					for (std::size_t i = 0; i < rows; ++i) {
-						const Posit* from = a.data + std::ptrdiff_t(i) * a.row_step;
-						if (a.column_step != 1) { for (std::size_t k = 0; k < K; ++k) line[k] = from[std::ptrdiff_t(k) * a.column_step]; from = line.data(); }
-						decode(from, K, x.data() + i * K);
-					}
-					const operand<Real> A{ x.data(), a_row.data(), a_column.data() };
-					const operand<Posit> B{ b.data, b_row.data(), b_column.data() };
-					if (rows <= 256u) multiply(A, range_a, rows, B, range_b, columns, K, c, destination<Posit>{ out, out_row.data(), 1 });
-					else products<nbits, es, bt, Real>(B, range_b, columns, K, c).run(A, range_a, 0, rows, { out, out_row.data(), 1 });
+					if (rows <= 256u) multiply_native<Real>(A, range_a, rows, B, range_b, columns - done, K, rest_of_c, to);
+					else products<nbits, es, bt, Real>(B, range_b, columns - done, K, rest_of_c).run(A, range_a, 0, rows, to);
 				};
 				if constexpr (nbits == 8u) {
 					// twice as many sums at a time, if floats hold them exactly

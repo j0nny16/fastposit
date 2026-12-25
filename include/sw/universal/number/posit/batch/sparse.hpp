@@ -15,23 +15,11 @@
 #include <cstdint>
 #include <cstring>
 #include <utility>
-#include <universal/number/posit/batch/vector_codec.hpp>
+#include <universal/number/posit/batch/operands.hpp>
 
 namespace sw { namespace universal { namespace posit_batch {
 
 #if POSIT_BATCH_AVX2
-
-	// f(0) ... f(N - 1), with the index as a constant
-	template<std::size_t N, typename F>
-	constexpr void unroll_scalar(F&& f) noexcept {
-		[&]<std::size_t... i>(std::index_sequence<i...>) { (f(std::integral_constant<std::size_t, i>{}), ...); }(std::make_index_sequence<N>{});
-	}
-	template<std::size_t N, typename F>
-	POSIT_AVX2_INLINE void unroll(F&& f) noexcept {
-		[&]<std::size_t... i>(std::index_sequence<i...>) __attribute__((target("avx2,fma"), always_inline)) { (f(std::integral_constant<std::size_t, i>{}), ...); }(std::make_index_sequence<N>{});
-	}
-	// for lambdas that are part of vector code
-#define POSIT_AVX2_STEP __attribute__((target("avx2,fma"), always_inline))
 
 	/// for each of the 256 sets of bits, the positions of its bits in order, one per byte
 	struct positions_of_bits {
