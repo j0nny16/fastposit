@@ -45,6 +45,31 @@ cmake -B build && cmake --build build -j 6 && ctest --test-dir build -j 8
 
 They are built for the processor at hand; `-DUNIVERSAL_NATIVE=OFF` builds them for any.
 
+## Comparison with the original
+
+`comparison/` holds the programs behind the two claims at the top. The first command fetches Stillwater's Universal and the version of
+2020 that PositNN uses:
+
+```bash
+comparison/originals.sh
+```
+
+```bash
+comparison/verify/all.sh g++
+```
+
+compares every kind of operation bit by bit, in about 10 minutes. `exhaustive.sh` leaves nothing out for 8 and 16 bits, `sanitize.sh` uses the
+sanitizers of g++, and `mutation_check.py` plants bugs to see whether the checks notice them. The benchmarks are two small numerical
+programs (Lorenz, Robertson), single operations and matrix products:
+
+```bash
+cmake -G Ninja -S comparison/bench -B comparison/bench/build && cmake --build comparison/bench/build -j 4
+```
+
+```bash
+comparison/bench/run.sh first && python3 comparison/bench/compare.py comparison/bench/results/first
+```
+
 ## License
 
 MIT, as Universal. See [LICENSE](LICENSE).

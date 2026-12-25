@@ -67,3 +67,5 @@ dbns.txt
 *.ppm
 mandelbrot*.ppm
 
+# the libraries that originals.sh fetches
+/comparison/originals/

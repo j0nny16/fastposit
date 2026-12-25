@@ -1,0 +1,101 @@
+// Microbenchmarks: ns per single operation on one pinned core, for every operation PositNN and the
+// numerical projects use. Operands are the same random numbers for every library, and the digest
+// of the results shows whether two libraries computed the same bits.
+//
+//   dist=near1  |x| log-uniform in [2^-3, 2^3), where posits carry the most fraction bits
+//   dist=wide   uniformly random encodings, every regime length equally often per bit pattern
+//
+// micro op=mul type=posit16es1 dist=near1 budget=1 measures one case, for perf
+#include <random>
+#include "../common/posit_lib.hpp"
+#include "../common/harness.hpp"
+
+using namespace harness;
+
+static double g_budget = 0.02;   // seconds per measurement
+static std::string g_op, g_type, g_dist;   // op=mul,div type=posit16es1 dist=near1: measure only these
+static constexpr std::size_t N = 1024;
+
+template<class P, class F, class Out>
+void measure(const char* op, const char* dist, F&& body, std::vector<Out>& out, double units) {
+	if (!g_op.empty() && ("," + g_op + ",").find("," + std::string(op) + ",") == std::string::npos) return;
+	auto t0 = clock::now();
+	body();                                     // warm up and calibrate
+	const double once = std::max(seconds_since(t0), 1e-7);
+	const int reps = std::max(5, std::min(2000000, int(g_budget / once)));
+	const Timing t = time_it([&] { body(); do_not_optimize(out[0]); }, reps, units);
+	Digest d;
+	for (const Out& x : out) d.add(raw_bits(x));
+	Json().s("project", "micro").s("lib", lib_name()).s("type", type_name_of<P>()).s("dist", dist).s("op", op)
+	      .n("ns", t.min_ns).n("ns_median", t.median_ns).n("cycles", t.cycles).n("instr", t.instructions).n("misses", t.branch_misses).hex("digest", d.h).print();
+}
+
+template<class P, unsigned nbits>
+void run(const char* dist) {
+	if ((!g_type.empty() && g_type != type_name_of<P>()) || (!g_dist.empty() && g_dist != dist)) return;
+	std::mt19937_64 rng(12345 + nbits);
+	std::uniform_real_distribution<double> ex(-3.0, 3.0);
+	std::vector<P> a(N), b(N), c(N), out(N);
+	std::vector<double> d(N), dout(N);
+	std::vector<float> f(N), fout(N);
+	const bool wide = dist[0] == 'w';
+	auto draw = [&]() -> P {
+		if (wide) {   // a random encoding, through its double value: exact for nbits <= 32
+			for (;;) {
+				const std::uint64_t u = rng() & ((nbits == 64) ? ~0ull : ((1ull << nbits) - 1ull));
+				P p;
+#if defined(POSIT_LIB_OLD)
+				p.set_raw_bits(u);
+#else
+				p.setbits(u);
+#endif
+				if (!p.isnar() && !p.iszero()) return p;
+			}
+		}
+		const double m = std::exp2(ex(rng));
+		return P((rng() & 1u) ? -m : m);
+	};
+	for (std::size_t i = 0; i < N; ++i) { a[i] = draw(); b[i] = draw(); c[i] = draw(); d[i] = std::exp2(ex(rng)) * ((rng() & 1u) ? -1 : 1); f[i] = float(d[i]); }
+
+	measure<P>("add", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = a[i] + b[i]; }, out, N);
+	measure<P>("sub", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = a[i] - b[i]; }, out, N);
+	measure<P>("mul", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = a[i] * b[i]; }, out, N);
+	measure<P>("div", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = a[i] / b[i]; }, out, N);
+	measure<P>("fma", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = fused_madd(a[i], b[i], c[i]); }, out, N);
+	measure<P>("sqrt", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = sqrt(a[i].isneg() ? -a[i] : a[i]); }, out, N);
+	measure<P>("less", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = (a[i] < b[i]) ? a[i] : b[i]; }, out, N);
+	measure<P>("from_double", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = P(d[i]); }, out, N);
+	measure<P>("from_float", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = P(f[i]); }, out, N);
+	measure<P>("to_double", dist, [&] { for (std::size_t i = 0; i < N; ++i) dout[i] = double(a[i]); }, dout, N);
+	measure<P>("to_float", dist, [&] { for (std::size_t i = 0; i < N; ++i) fout[i] = float(a[i]); }, fout, N);
+	const P power(1.5);
+	auto positive = [](const P& x) { return x.isneg() ? -x : x; };
+	measure<P>("reciprocal", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = P(1) / a[i]; }, out, N);
+	measure<P>("exp", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = exp(a[i]); }, out, N);
+	measure<P>("log", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = log(positive(a[i])); }, out, N);
+	measure<P>("sin", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = sin(a[i]); }, out, N);
+	measure<P>("tanh", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = tanh(a[i]); }, out, N);
+	measure<P>("pow", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = pow(positive(a[i]), power); }, out, N);
+	// a dependent chain: the latency an iterative algorithm sees
+	{
+		std::vector<P> one(1);
+		measure<P>("chain_muladd", dist, [&] {
+			P x = a[0];
+			const P half(0.5);
+			for (std::size_t i = 0; i < N; ++i) x = x * half + b[i];
+			one[0] = x;
+		}, one, 2.0 * N);
+		measure<P>("quire_dot", dist, [&] { one[0] = quire_dot(a.data(), b.data(), N); }, one, N);
+	}
+}
+
+int main(int argc, char** argv) {
+	pin_to(int(arg(argc, argv, "cpu", 4)));
+	g_budget = arg(argc, argv, "budget", g_budget);
+	g_op = arg_text(argc, argv, "op"); g_type = arg_text(argc, argv, "type"); g_dist = arg_text(argc, argv, "dist");
+	for (const char* dist : {"near1", "wide"}) {
+		run<pt<8, 0>, 8>(dist);   run<pt<8, 1>, 8>(dist);   run<pt<8, 2>, 8>(dist);
+		run<pt<16, 1>, 16>(dist); run<pt<16, 2>, 16>(dist); run<pt<32, 2>, 32>(dist);
+	}
+	return 0;
+}
