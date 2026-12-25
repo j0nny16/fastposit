@@ -229,11 +229,16 @@ namespace sw { namespace universal { namespace posit_functions {
 			}
 		}
 	};
-	// The table, filled by the first call. Compilers ask once per function or loop, as with posit_native::results
+	// The table, filled by the first call. Compilers ask once per function or loop, as with posit_native::results. They must
+	// not find out which address they get: clang would use it without the call, and nobody would fill the table
 	template<typename Posit, typename General>
 	POSIT_NATIVE_CONSTANT const auto* results() noexcept {
 		static const result_table<Posit, General> table;
-		return table.result;
+		const auto* address = table.result;
+#if defined(__GNUC__) || defined(__clang__)
+		__asm__("" : "+r"(address));
+#endif
+		return address;
 	}
 	template<typename Posit, typename General>
 	POSIT_NATIVE_INLINE Posit tabulated(Posit x, General) noexcept {
