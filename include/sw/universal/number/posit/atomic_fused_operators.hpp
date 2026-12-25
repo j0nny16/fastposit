@@ -7,7 +7,8 @@
 //
 // This file is part of the universal numbers project, which is released under an MIT Open Source license.
 //
-// For nbits <= 32, fma and fmma are evaluated on one word (posit_word.hpp). Otherwise
+// For nbits <= 32, fma and fmma are evaluated on doubles (posit_native.hpp) or on one word (posit_word.hpp),
+// and fam on doubles when a + b is one. Otherwise
 // fma(a, b, c) = a*b + c, fam(a, b, c) = (a + b)*c and fmma(a, b, c, d) = a*b +/- c*d are evaluated on
 // 64-bit limbs (#2071). Each posit enters as its exact significand and scale (posit_limbs::decode),
 // products are exact, and sums are exact too, except that an addend too small to move the result
@@ -28,6 +29,7 @@
 // multiplied by c before rounding; extra = fbits keeps |L c| below the boundary spacing of H c.
 
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <universal/number/posit/posit_limbs.hpp>
@@ -162,6 +164,18 @@ namespace posit_fused {
 		return p;
 	}
 
+	// (a + b) * c on doubles, when a + b is one, as it is unless one of a and b is tiny: the product is rounded to odd
+	// first, with its error in the last bit, and then once more to the posit. False otherwise, and for a + b = NaR
+	template<unsigned nbits, unsigned es>
+	POSIT_NATIVE_INLINE bool fam_of_doubles(posit_native::code a, posit_native::code b, posit_native::code c, posit_native::code& result) noexcept {
+		using namespace posit_native;
+		const double x = value<nbits, es>(a), y = value<nbits, es>(b), z = value<nbits, es>(c), s = x + y;
+		if (!(sum_error(x, y, s) == 0.0)) return false;
+		const double p = s * z;
+		result = encode<nbits, es>(jammed(p, std::fma(s, z, -p)));
+		return true;
+	}
+
 	// limbs for every intermediate. With F = fbits, a significand has at most F + 1 bits and a product
 	// 2F + 2. After the collapse, the addend L of an add starts no lower than cut - 1, and cut is at
 	// most 2F + 3 + extra below the msb of H, so a sum spans at most 4F + 6 bits (fmma: two products),
@@ -206,6 +220,10 @@ template<unsigned nbits, unsigned es, typename bt>
 posit<nbits, es, bt> fam(const posit<nbits, es, bt>& a, const posit<nbits, es, bt>& b,
                          const posit<nbits, es, bt>& c) {
 	using namespace posit_fused;
+	if constexpr (posit_native::supported<nbits, es>) {
+		posit_native::code r = 0;
+		if (fam_of_doubles<nbits, es>(a.code(), b.code(), c.code(), r)) [[likely]] return posit<nbits, es, bt>().setbits(r);
+	}
 	constexpr std::size_t N = capacity<nbits, es, bt>();
 	constexpr std::int64_t F = posit<nbits, es, bt>::fbits;
 	if (a.isnar() || b.isnar() || c.isnar()) { posit<nbits, es, bt> r; r.setnar(); return r; }

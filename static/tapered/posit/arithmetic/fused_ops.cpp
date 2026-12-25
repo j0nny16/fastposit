@@ -290,6 +290,37 @@ namespace sw { namespace universal {
 		return nrOfFailedTests;
 	}
 
+	// (a + b) c as close to a point T halfway between two posits as a and b allow: a + b is T / c with twice the bits of a
+	// posit. For 32 bits a double is not enough to tell on which side of T the product is, which an odd c makes a third, a
+	// fifth and so on of its last place
+	template<typename Posit>
+	int VerifyFamAtTies(unsigned nrSamples, std::uint64_t seed, bool reportTestCases) {
+		std::mt19937_64 rng(seed);
+		int nrOfFailedTests = 0;
+		for (unsigned i = 0; i < nrSamples; ++i) {
+			Posit t(1), a, b;
+			t.setbits((t.encoding() + (rng() >> (64u - Posit::nbits + 3u))));     // from 1 to a few powers of two
+			Posit next(t); ++next;
+			const Posit c(int(3 + 2 * (rng() % 15u)));
+			const double T = (double(t) + double(next)) / 2.0, sum = T / double(c);
+			a = Posit(sum);
+			b = Posit(sum - double(a));
+			if (rng() % 2u != 0u) { a = -a; b = -b; }
+			if (rng() % 4u == 0u) { if (rng() % 2u != 0u) ++b; else --b; }
+			quire<Posit> q;
+			q += quire_mul(a, c);
+			q += quire_mul(b, c);
+			const Posit got = fam(a, b, c), ref = quire_resolve(q);
+			if (got == ref) continue;
+			++nrOfFailedTests;
+			if (reportTestCases && nrOfFailedTests < 10) {
+				std::cerr << "FAIL " << type_tag(a) << " fam at a tie: a = " << to_binary(a) << " b = " << to_binary(b)
+				          << " c = " << to_binary(c) << " got " << to_binary(got) << " expected " << to_binary(ref) << '\n';
+			}
+		}
+		return nrOfFailedTests;
+	}
+
 	// configurations where es + 2 >= nbits did not compile: no fraction bits
 	int VerifySmallConfigurations(bool reportTestCases) {
 		int fails = VerifyFmaFam<5, 3>(reportTestCases) + VerifyFmaFam<4, 2>(reportTestCases) + VerifyFmaFam<3, 1>(reportTestCases);
@@ -353,6 +384,9 @@ try {
 	nrOfFailedTestCases += ReportTestResult(VerifyWideAgainstQuire<posit<32, 2>>(5000, 2099, reportTestCases), "posit<32,2>", "fma, fam, fmma vs quire");
 	nrOfFailedTestCases += ReportTestResult(VerifyWideAgainstQuire<posit<64, 3>>(2000, 2100, reportTestCases), "posit<64,3>", "fma, fam, fmma vs quire");
 	nrOfFailedTestCases += ReportTestResult(VerifyWideAgainstQuire<posit<128, 4>>(300, 2101, reportTestCases), "posit<128,4>", "fma, fam, fmma vs quire");
+	nrOfFailedTestCases += ReportTestResult(VerifyFamAtTies<posit<16, 2>>(20000, 2272, reportTestCases), "posit<16,2>", "fam at ties");
+	nrOfFailedTestCases += ReportTestResult(VerifyFamAtTies<posit<32, 1>>(20000, 2273, reportTestCases), "posit<32,1>", "fam at ties");
+	nrOfFailedTestCases += ReportTestResult(VerifyFamAtTies<posit<32, 2>>(20000, 2274, reportTestCases), "posit<32,2>", "fam at ties");
 	// es large against nbits: 1 or 0 fraction bits. quire_resolve put its sticky bit on the posit's
 	// guard bit there and rounded about 1 in 5 sums up a posit (#2113)
 	nrOfFailedTestCases += ReportTestResult(VerifyWideAgainstQuire<posit<8, 4>>(20000, 2113, reportTestCases), "posit<8,4>", "fma, fam, fmma vs quire");
