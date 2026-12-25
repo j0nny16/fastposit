@@ -32,15 +32,21 @@ namespace sw { namespace universal { namespace posit_batch {
 	///////////////////////////////////////////////////////////////////
 	///   the operations on blocks
 
+	/// a native result s of an operation whose exact result is s + rest, up to the sign and whether it is 0
+	template<typename L>
+	struct native_result { typename L::V s, rest; };
+
 	// Every operation has
 	//   how      how it reads its operands
-	//   apply    one vector of each operand to native results with their addends
-	//   finish   the encodings of these, with the signs and NaR that follow from the encodings of the operands
+	//   native   one vector of each operand to a native result, whose exponent decides what to add to it
+	//   rounded  that sum, rounded as if the native result were exact
+	//   finish   the encodings of the sums, with the signs and NaR that follow from the encodings of the operands
 	template<unsigned nbits, unsigned es>
 	struct operations {
 		using Block = block<nbits, es>;
 		using L = typename Block::L;
 		using V = typename Block::V;
+		using Native = native_result<L>;
 		using operation = posit_native::operation;
 
 		// whether every product of two values is a native number, and whether quotients and roots are so far from a tie
@@ -49,19 +55,23 @@ namespace sw { namespace universal { namespace posit_batch {
 		static constexpr bool exact_products = 2 * posit_native::digits<nbits, es> <= bits;
 		static constexpr bool narrow         = 2 * posit_native::digits<nbits, es> + 2 <= bits;
 
-		template<operation op>
+		template<operation op, reading operands = (op == operation::add || op == operation::sub) ? reading::value : reading::positive>
 		struct arithmetic {
 			static constexpr bool sum = op == operation::add || op == operation::sub;
-			static constexpr reading how = sum ? reading::value : reading::positive;
-			POSIT_AVX2_INLINE static V apply(V a, V b) noexcept {
-				if constexpr (op == operation::add) return rounded(L::add(a, b));
-				else if constexpr (op == operation::sub) return rounded(L::sub(a, b));
-				else if constexpr (op == operation::mul) return L::fma(a, b, addend_of<nbits, es>(L::mul(a, b)));
+			static constexpr reading how = operands;
+			POSIT_AVX2_INLINE static Native native(V a, V b) noexcept {
+				if constexpr (op == operation::add) return { L::add(a, b), a };
+				else if constexpr (op == operation::sub) return { L::sub(a, b), a };
+				else if constexpr (op == operation::mul) return { L::mul(a, b), a };
 				else {
-					const V q = L::div(a, b);
-					if constexpr (narrow) return rounded(q);
-					else return L::add(to_odd(q, L::fnma(q, b, a)), addend_of<nbits, es>(q));      // the remainder is exact
+					const V q = L::div(a, b), rest = L::fnma(q, b, a);                 // the remainder is exact
+					return { q, how == reading::value ? toward(rest, a) : rest };
 				}
+			}
+			POSIT_AVX2_INLINE static V rounded(const Native& x, V addend, V a, V b) noexcept {
+				if constexpr (op == operation::mul) return L::fma(a, b, addend);
+				else if constexpr (sum || narrow) return L::add(x.s, addend);
+				else return L::add(to_odd(x.s, x.rest), addend);
 			}
 			POSIT_AVX2_INLINE static __m256i finish(__m256i r, __m256i a, __m256i b) noexcept {
 				__m256i bad = _mm256_or_si256(Block::size(a), Block::size(b));
@@ -72,25 +82,23 @@ namespace sw { namespace universal { namespace posit_batch {
 		};
 		struct sqrt {
 			static constexpr reading how = reading::positive;
-			POSIT_AVX2_INLINE static V apply(V a) noexcept {
-				const V q = L::sqrt(a);
-				if constexpr (narrow) return rounded(q);
-				else return L::add(to_odd(q, L::fnma(q, q, a)), addend_of<nbits, es>(q));
-			}
+			POSIT_AVX2_INLINE static Native native(V a) noexcept { const V q = L::sqrt(a); return { q, L::fnma(q, q, a) }; }
+			POSIT_AVX2_INLINE static V rounded(const Native& x, V addend, V) noexcept { return L::add(narrow ? x.s : to_odd(x.s, x.rest), addend); }
 			POSIT_AVX2_INLINE static __m256i finish(__m256i r, __m256i a) noexcept { return Block::nar_if(Block::sign(r, a), a); }
 		};
 		/// a b + c
 		struct fma {
 			static constexpr reading how = reading::value;
-			POSIT_AVX2_INLINE static V apply(V a, V b, V c) noexcept {
+			POSIT_AVX2_INLINE static Native native(V a, V b, V c) noexcept {
 				V s = L::mul(a, b);
-				if constexpr (exact_products) { const V e = add_exactly<L>(s, c); return rounded(s, e); }
+				if constexpr (exact_products) { const V e = add_exactly<L>(s, c); return { s, e }; }
 				else {
 					const V lost = L::fms(a, b, s);
 					const V e = L::add(add_exactly<L>(s, c), lost), t = L::add(s, e);
-					return rounded(t, L::sub(e, L::sub(t, s)));
+					return { t, L::sub(e, L::sub(t, s)) };
 				}
 			}
+			POSIT_AVX2_INLINE static V rounded(const Native& x, V addend, V, V, V) noexcept { return L::add(to_odd(x.s, toward(x.rest, x.s)), addend); }
 			POSIT_AVX2_INLINE static __m256i finish(__m256i r, __m256i a, __m256i b, __m256i c) noexcept {
 				return Block::nar_if(r, _mm256_or_si256(_mm256_or_si256(Block::size(a), Block::size(b)), Block::size(c)));
 			}
@@ -98,27 +106,24 @@ namespace sw { namespace universal { namespace posit_batch {
 		/// a b + c d
 		struct fmma {
 			static constexpr reading how = reading::value;
-			POSIT_AVX2_INLINE static V apply(V a, V b, V c, V d) noexcept {
+			POSIT_AVX2_INLINE static Native native(V a, V b, V c, V d) noexcept {
 				V s = L::mul(a, b);
 				const V p = L::mul(c, d);
-				if constexpr (exact_products) { const V e = add_exactly<L>(s, p); return rounded(s, e); }
+				if constexpr (exact_products) { const V e = add_exactly<L>(s, p); return { s, e }; }
 				else {
 					// s + p, their error and those of the two products: the smallest are added first
 					V low = L::fms(a, b, s);
 					const V last = add_exactly<L>(low, L::fms(c, d, p));
 					V e = add_exactly<L>(s, p);
 					const V more = add_exactly<L>(e, low), t = L::add(s, e);
-					return rounded(t, L::add(L::sub(e, L::sub(t, s)), L::add(more, last)));
+					return { t, L::add(L::sub(e, L::sub(t, s)), L::add(more, last)) };
 				}
 			}
+			POSIT_AVX2_INLINE static V rounded(const Native& x, V addend, V, V, V, V) noexcept { return L::add(to_odd(x.s, toward(x.rest, x.s)), addend); }
 			POSIT_AVX2_INLINE static __m256i finish(__m256i r, __m256i a, __m256i b, __m256i c, __m256i d) noexcept {
 				return Block::nar_if(r, _mm256_or_si256(_mm256_or_si256(Block::size(a), Block::size(b)), _mm256_or_si256(Block::size(c), Block::size(d))));
 			}
 		};
-
-	private:
-		POSIT_AVX2_INLINE static V rounded(V s) noexcept { return L::add(s, addend_of<nbits, es>(s)); }
-		POSIT_AVX2_INLINE static V rounded(V s, V rest) noexcept { return L::add(to_odd_signed(s, rest), addend_of<nbits, es>(s)); }
 	};
 
 	///////////////////////////////////////////////////////////////////
@@ -175,7 +180,10 @@ namespace sw { namespace universal { namespace posit_batch {
 
 	private:
 		template<std::size_t part, typename... Known>
-		POSIT_AVX2_INLINE static typename Block::V apply(const Known&... k) noexcept { return Op::apply(k.block.v[part]...); }
+		POSIT_AVX2_INLINE static typename Block::V apply(const Known&... k) noexcept {
+			const auto x = Op::native(k.block.v[part]...);
+			return Op::rounded(x, Block::addend(x.s), k.block.v[part]...);
+		}
 		template<std::size_t... part, typename... Known>
 		POSIT_AVX2_INLINE static __m256i compute(std::index_sequence<part...>, const Known&... k) noexcept {
 			const typename Block::V t[Block::parts] = { apply<part>(k...)... };
@@ -193,10 +201,12 @@ namespace sw { namespace universal { namespace posit_batch {
 	POSIT_AVX2_INLINE __m256i look_up_bytes(const std::uint8_t* table, __m256i index) noexcept {
 		return _mm256_mask_i32gather_epi32(_mm256_setzero_si256(), reinterpret_cast<const int*>(table), index, complete_mask(), 1);
 	}
-	/// the results of all pairs of 8-bit encodings
+	/// The results of all pairs of 8-bit encodings. A difference is a sum with -b, whose encoding is that of b, negated
+	template<bool difference>
 	struct from_pairs {
 		const std::uint8_t* table;
 		POSIT_AVX2_INLINE __m256i operator()(__m256i a, __m256i b) const noexcept {
+			if constexpr (difference) b = _mm256_sub_epi8(_mm256_setzero_si256(), b);
 			const __m256i low = _mm256_set1_epi16(255), index = _mm256_set1_epi32(0xFFFF);
 			const __m256i even = _mm256_or_si256(_mm256_slli_epi16(a, 8), _mm256_and_si256(b, low));
 			const __m256i odd  = _mm256_or_si256(_mm256_andnot_si256(low, a), _mm256_srli_epi16(b, 8));
@@ -238,13 +248,13 @@ namespace sw { namespace universal { namespace posit_batch {
 		static const roots table;
 		return table.result;
 	}
-	template<typename Posit>
+	template<bool difference, typename Posit>
 	POSIT_AVX2 inline void look_up_pairs(std::size_t n, const std::uint8_t* table, Posit* r, const Posit* a, const Posit* b) noexcept {
-		each(n, from_pairs{ table }, r, elements<Posit>{ a }, elements<Posit>{ b });
+		each(n, from_pairs<difference>{ table }, r, elements<Posit>{ a }, elements<Posit>{ b });
 	}
-	template<typename Posit>
+	template<bool difference, typename Posit>
 	POSIT_AVX2 inline void look_up_pairs(std::size_t n, const std::uint8_t* table, Posit* r, const Posit* a, const Posit& b) noexcept {
-		each(n, from_pairs{ table }, r, elements<Posit>{ a }, repeated{ broadcast(b) });
+		each(n, from_pairs<difference>{ table }, r, elements<Posit>{ a }, repeated{ broadcast(b) });
 	}
 	template<typename Posit>
 	POSIT_AVX2 inline void look_up_each(std::size_t n, const std::uint8_t* table, Posit* r, const Posit* a) noexcept {
@@ -267,10 +277,8 @@ namespace sw { namespace universal { namespace posit_batch {
 		if constexpr (vectorizable<nbits, es, bt>) {
 			if (!use_vectors<nbits, es, bt>(n)) return false;
 			if constexpr (posit_native::tabulated<nbits>) {
-				if constexpr (std::is_pointer_v<Second> || op == operation::div) {
-					if constexpr (op == operation::sub) compute_in_blocks<block<nbits, es>, typename operations<nbits, es>::template arithmetic<op>>(n, r, a, b);
-					else look_up_pairs(n, pair_table<op, es>(), r, a, b);
-				}
+				constexpr bool difference = op == operation::sub;
+				if constexpr (std::is_pointer_v<Second> || op == operation::div) look_up_pairs<difference>(n, pair_table<difference ? operation::add : op, es>(), r, a, b);
 				else {   // a row of the table, which is symmetric; a - b = a + -b
 					const std::size_t row = (op == operation::sub) ? (0u - b.code()) & 255u : b.code();
 					look_up_each(n, pair_table<(op == operation::mul) ? operation::mul : operation::add, es>() + 256u * row, r, a);

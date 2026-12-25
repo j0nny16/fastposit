@@ -27,7 +27,7 @@ namespace sw { namespace universal { namespace posit_batch {
 	template<unsigned nbits, unsigned es>
 	POSIT_AVX2_INLINE __m256 addend_of(__m256 s) noexcept { return look_up(addends<nbits, es, float, false>.addend, _mm256_srli_epi32(_mm256_castps_si256(s), 23)); }
 	template<unsigned nbits, unsigned es>
-	POSIT_AVX2_INLINE __m256d addend_of(__m256d s) noexcept { return look_up(posit_native::rounding<nbits, es>.addend, _mm256_srli_epi64(_mm256_castpd_si256(s), 52)); }
+	POSIT_AVX2_INLINE __m256d addend_of(__m256d s) noexcept { return look_up(addends<nbits, es, double, false>.addend, _mm256_srli_epi64(_mm256_castpd_si256(s), 52)); }
 
 	// Rounding to odd: s, whose exact value is s + rest, or its neighbor on the side of rest, whichever is odd.
 	// No posit and no tie between two posits is odd, so rounding that to a posit rounds the exact value. Here for s > 0;
@@ -41,20 +41,20 @@ namespace sw { namespace universal { namespace posit_batch {
 		const __m256i r = _mm256_castpd_si256(rest);
 		return _mm256_castsi256_pd(_mm256_or_si256(_mm256_sub_epi64(_mm256_castpd_si256(s), _mm256_srli_epi64(r, 63)), _mm256_srli_epi64(r, 61)));
 	}
-	// for s of any sign: a negative one turns rest around
-	POSIT_AVX2_INLINE __m256 to_odd_signed(__m256 s, __m256 rest) noexcept {
-		return to_odd(s, _mm256_castsi256_ps(_mm256_sign_epi32(_mm256_castps_si256(rest), _mm256_castps_si256(s))));
-	}
-	POSIT_AVX2_INLINE __m256d to_odd_signed(__m256d s, __m256d rest) noexcept {
-		return to_odd(s, _mm256_castsi256_pd(_mm256_sign_epi32(_mm256_castpd_si256(rest), _mm256_castpd_si256(s))));
-	}
+	// to_odd takes a rest that is positive where the magnitude of s is too small: this one turns it around where s, or
+	// another number of its sign, is negative
+	POSIT_AVX2_INLINE __m256 toward(__m256 rest, __m256 s) noexcept { return _mm256_castsi256_ps(_mm256_sign_epi32(_mm256_castps_si256(rest), _mm256_castps_si256(s))); }
+	POSIT_AVX2_INLINE __m256d toward(__m256d rest, __m256d s) noexcept { return _mm256_castsi256_pd(_mm256_sign_epi32(_mm256_castpd_si256(rest), _mm256_castpd_si256(s))); }
 
 	///////////////////////////////////////////////////////////////////
 	///   blocks
 
-	/// what a block holds: the values, or the magnitudes with zero read as minpos. That is a number to divide by, and
-	/// the sign of the encoding, which the result needs anyway, makes a zero of it again
-	enum class reading { value, positive };
+	/// What a block holds:
+	///   value      the values, and some number for NaR
+	///   or_nan     the values, and NaN for NaR
+	///   positive   the magnitudes, with zero read as minpos. That is a number to divide by, and the sign of the encoding,
+	///              which the result needs anyway, makes a zero of it again
+	enum class reading { value, or_nan, positive };
 
 	template<unsigned es>
 	POSIT_AVX2_INLINE __m256i times_two_to_es(__m256i bits) noexcept {
@@ -68,7 +68,7 @@ namespace sw { namespace universal { namespace posit_batch {
 	template<unsigned es, reading how>
 	POSIT_AVX2_INLINE two_floats read_floats(__m256i x) noexcept {
 		const __m256i half = _mm256_set1_epi16(1 << 14), upper = _mm256_set1_epi32(int(0xFFFF0000u));
-		const __m256i w = _mm256_sub_epi16(_mm256_abs_epi16(x), half);
+		const __m256i m = _mm256_abs_epi16(x), w = _mm256_sub_epi16(m, half);
 		__m256i z = _mm256_sub_epi16(half, _mm256_abs_epi16(w));
 		if constexpr (how == reading::positive) z = _mm256_max_epi16(z, _mm256_set1_epi16(1));
 		const __m256i z0 = _mm256_slli_epi32(z, 16), z1 = _mm256_and_si256(z, upper);
@@ -83,8 +83,15 @@ namespace sw { namespace universal { namespace posit_batch {
 		else {
 			// 1.0 with the signs, and 0 for zero
 			const __m256i one = _mm256_or_si256(_mm256_and_si256(x, _mm256_set1_epi16(std::int16_t(-0x8000))), _mm256_set1_epi16(127 << 7));
-			return { _mm256_castsi256_ps(_mm256_sign_epi32(_mm256_add_epi32(_mm256_slli_epi32(one, 16), e0), z0)),
-			         _mm256_castsi256_ps(_mm256_sign_epi32(_mm256_add_epi32(_mm256_and_si256(one, upper), e1), z1)) };
+			__m256i r0 = _mm256_sign_epi32(_mm256_add_epi32(_mm256_slli_epi32(one, 16), e0), z0);
+			__m256i r1 = _mm256_sign_epi32(_mm256_add_epi32(_mm256_and_si256(one, upper), e1), z1);
+			if constexpr (how == reading::or_nan) {
+				if ((unsigned(_mm256_movemask_epi8(m)) & 0xAAAAAAAAu) != 0u) [[unlikely]] {      // only the magnitude of NaR is negative
+					const __m256i nar = _mm256_srai_epi16(m, 15);
+					r0 = _mm256_or_si256(r0, _mm256_slli_epi32(nar, 16)); r1 = _mm256_or_si256(r1, _mm256_and_si256(nar, upper));
+				}
+			}
+			return { _mm256_castsi256_ps(r0), _mm256_castsi256_ps(r1) };
 		}
 	}
 
@@ -113,6 +120,7 @@ namespace sw { namespace universal { namespace posit_batch {
 		using V = __m256;
 		static constexpr std::size_t parts = 2;
 		V v[parts];
+		POSIT_AVX2_INLINE static V addend(V s) noexcept { return addend_of<16u, es>(s); }
 		template<reading how>
 		POSIT_AVX2_INLINE static block read(__m256i x) noexcept {
 			const two_floats f = read_floats<es, how>(x);
@@ -131,6 +139,7 @@ namespace sw { namespace universal { namespace posit_batch {
 		using V = __m256d;
 		static constexpr std::size_t parts = 4;
 		V v[parts];
+		POSIT_AVX2_INLINE static V addend(V s) noexcept { return addend_of<16u, es>(s); }
 		template<reading how>
 		POSIT_AVX2_INLINE static block read(__m256i x) noexcept {
 			const two_floats f = read_floats<es, how>(x);
@@ -151,12 +160,16 @@ namespace sw { namespace universal { namespace posit_batch {
 		using V = __m256d;
 		static constexpr std::size_t parts = 2;
 		V v[parts];
+		POSIT_AVX2_INLINE static V addend(V s) noexcept { return addend_of<32u, es>(s); }
 		template<reading how>
 		POSIT_AVX2_INLINE static block read(__m256i x) noexcept {
 			__m256i m = size(x);
 			if constexpr (how == reading::positive) m = _mm256_max_epu32(m, _mm256_set1_epi32(1));
-			double_halves d = read_words<es, how == reading::value>(m);
-			if constexpr (how == reading::value) d.upper = _mm256_or_si256(d.upper, _mm256_and_si256(x, _mm256_set1_epi32(int(0x80000000u))));
+			double_halves d = read_words<es, how != reading::positive>(m);
+			if constexpr (how != reading::positive) d.upper = _mm256_or_si256(d.upper, _mm256_and_si256(x, _mm256_set1_epi32(int(0x80000000u))));
+			if constexpr (how == reading::or_nan) {
+				if (_mm256_movemask_ps(_mm256_castsi256_ps(m)) != 0) [[unlikely]] d.upper = _mm256_or_si256(d.upper, _mm256_srai_epi32(m, 31));
+			}
 			return { { _mm256_castsi256_pd(_mm256_unpacklo_epi32(d.lower, d.upper)), _mm256_castsi256_pd(_mm256_unpackhi_epi32(d.lower, d.upper)) } };
 		}
 		POSIT_AVX2_INLINE static __m256i write(const V (&t)[parts]) noexcept {
@@ -187,6 +200,7 @@ namespace sw { namespace universal { namespace posit_batch {
 		using V = __m256;
 		static constexpr std::size_t parts = 4;
 		V v[parts];
+		POSIT_AVX2_INLINE static V addend(V s) noexcept { return addend_of<8u, es>(s); }
 		template<reading how>
 		POSIT_AVX2_INLINE static block read(__m256i x) noexcept {
 			if constexpr (how == reading::positive) x = _mm256_max_epu8(size(x), _mm256_set1_epi8(1));

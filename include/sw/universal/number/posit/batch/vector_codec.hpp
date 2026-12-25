@@ -211,18 +211,20 @@ namespace sw { namespace universal { namespace posit_batch {
 	template<unsigned nbits, unsigned es, typename Real, bool tiny>
 	inline constexpr addend_table<nbits, es, Real, tiny> addends{};
 
-	// The sum of a native number and its addend, or 0 for 0. Of two NaN, the processor returns the first operand: the
-	// addend, which holds NaR. The compiler may exchange operands, so it does not see this addition
+	// addend + x. Of two NaN, the processor returns the first operand: the addend, which holds NaR. The compiler may
+	// exchange operands, so it does not see this addition
+	POSIT_AVX2_INLINE __m256 add_to_addend(__m256 addend, __m256 x) noexcept { __asm__("vaddps {%1, %0, %0|%0, %0, %1}" : "+x"(addend) : "x"(x)); return addend; }
+	POSIT_AVX2_INLINE __m256d add_to_addend(__m256d addend, __m256d x) noexcept { __asm__("vaddpd {%1, %0, %0|%0, %0, %1}" : "+x"(addend) : "x"(x)); return addend; }
+
+	// the sum of any native number and its addend, or 0 for 0
 	template<unsigned nbits, unsigned es>
 	POSIT_AVX2_INLINE __m256 encoding_of(__m256 f) noexcept {
-		__m256 t = look_up(addends<nbits, es, float, true>.addend, _mm256_srli_epi32(_mm256_castps_si256(f), 23));
-		__asm__("vaddps {%1, %0, %0|%0, %0, %1}" : "+x"(t) : "x"(f));
+		const __m256 t = add_to_addend(look_up(addends<nbits, es, float, true>.addend, _mm256_srli_epi32(_mm256_castps_si256(f), 23)), f);
 		return _mm256_andnot_ps(_mm256_cmp_ps(f, _mm256_setzero_ps(), _CMP_EQ_OQ), t);
 	}
 	template<unsigned nbits, unsigned es>
 	POSIT_AVX2_INLINE __m256d encoding_of(__m256d d) noexcept {
-		__m256d t = look_up(addends<nbits, es, double, true>.addend, _mm256_srli_epi64(_mm256_castpd_si256(d), 52));
-		__asm__("vaddpd {%1, %0, %0|%0, %0, %1}" : "+x"(t) : "x"(d));
+		const __m256d t = add_to_addend(look_up(addends<nbits, es, double, true>.addend, _mm256_srli_epi64(_mm256_castpd_si256(d), 52)), d);
 		return _mm256_andnot_pd(_mm256_cmp_pd(d, _mm256_setzero_pd(), _CMP_EQ_OQ), t);
 	}
 	// the lowest nbits of 32-bit lanes, sign-extended
