@@ -102,7 +102,7 @@ namespace sw { namespace universal { namespace posit_sums {
 		result = encoding_in<nbits>(t);
 		// The next number halfway between two posits is half a step less |s - (t - addend)| away from s where posits are evenly
 		// spaced. Below a power of two steps may be shorter, by a factor of up to 8: there the second condition is enough
-		return (std::fabs(s - (t - addend)) + e < half && e < 0.125 * half) || (e == 0.0 && t == t);
+		return (std::fabs(s - (t - addend)) + e < half && 8.0 * e < half) || (e == 0.0 && t == t);
 	}
 
 	// a native sum, and the magnitudes of all its partial sums that may be rounded, as far as they are needed
