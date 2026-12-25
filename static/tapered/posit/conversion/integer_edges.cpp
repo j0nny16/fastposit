@@ -76,6 +76,39 @@ namespace sw { namespace universal {
 		return fails;
 	}
 
+	// Integers next to a point halfway between two posits, one less, equal or one more. Above 2^53 a double may not tell
+	// them apart, so such an integer must not be rounded to a double first
+	template<unsigned nbits, unsigned es>
+	int VerifyIntegersNextToTies(bool reportTestCases) {
+		using Posit = posit<nbits, es>;
+		int fails = 0;
+		auto check = [&](long long n, const Posit& expected) {
+			const bool fromUnsigned = (n < 0 || Posit(static_cast<unsigned long long>(n)) == expected);
+			if (Posit(n) == expected && fromUnsigned) return;
+			++fails;
+			if (reportTestCases && fails < 10) std::cerr << "FAIL " << type_tag(expected) << '(' << n << ") = " << Posit(n) << ", expected " << expected << '\n';
+		};
+		// from 1 to 2^62, up to a hundred encodings between one power of two and the next
+		const std::uint64_t last = Posit(std::ldexp(1.0, 62)).encoding();
+		std::uint64_t step = 1;
+		for (std::uint64_t i = Posit(1).encoding(); i < last; i += step) {
+			const int scale = std::ilogb(double(Posit().setbits(i)));
+			step = (Posit(std::ldexp(1.0, scale + 1)).encoding() - Posit(std::ldexp(1.0, scale)).encoding()) / 100u + 1u;
+			Posit below, above;
+			posit<nbits + 1, es> middle;
+			below.setbits(i);
+			above.setbits(i + 1u);
+			middle.setbits(2u * i + 1u);
+			const double tie = double(middle);
+			if (tie != std::floor(tie) || tie - double(below) < 1.0 || double(above) - tie < 1.0) continue;
+			const long long t = static_cast<long long>(tie);
+			const Posit even = (i % 2u == 0u) ? below : above;
+			check(t - 1, below); check(t, even); check(t + 1, above);
+			check(1 - t, -below); check(-t, -even); check(-t - 1, -above);
+		}
+		return fails;
+	}
+
 	// every encoding: the cast is trunc of the value, clamped to [-max, max]; NaR is min
 	template<unsigned nbits, unsigned es, typename Integer>
 	int VerifyCastExhaustive(bool reportTestCases) {
@@ -144,6 +177,11 @@ try {
 #if REGRESSION_LEVEL_1
 	nrOfFailedTestCases += ReportTestResult(VerifyWideIntegerConstruction(reportTestCases), test_tag, "integer -> posit > 64 bits");
 	nrOfFailedTestCases += ReportTestResult(VerifyIntegerCasts(reportTestCases), test_tag, "posit -> int/long/long long");
+	nrOfFailedTestCases += ReportTestResult(VerifyIntegersNextToTies<8, 2>(reportTestCases), test_tag, "integers next to ties -> posit<8,2>");
+	nrOfFailedTestCases += ReportTestResult(VerifyIntegersNextToTies<16, 1>(reportTestCases), test_tag, "integers next to ties -> posit<16,1>");
+	nrOfFailedTestCases += ReportTestResult(VerifyIntegersNextToTies<16, 2>(reportTestCases), test_tag, "integers next to ties -> posit<16,2>");
+	nrOfFailedTestCases += ReportTestResult(VerifyIntegersNextToTies<32, 2>(reportTestCases), test_tag, "integers next to ties -> posit<32,2>");
+	nrOfFailedTestCases += ReportTestResult(VerifyIntegersNextToTies<64, 3>(reportTestCases), test_tag, "integers next to ties -> posit<64,3>");
 	nrOfFailedTestCases += ReportTestResult((VerifyCastExhaustive<12, 2, int>(reportTestCases)), test_tag, "(int)posit<12,2>");
 	nrOfFailedTestCases += ReportTestResult((VerifyCastExhaustive<10, 3, int>(reportTestCases)), test_tag, "(int)posit<10,3>");
 	nrOfFailedTestCases += ReportTestResult((VerifyCastExhaustive<12, 4, long long>(reportTestCases)), test_tag, "(long long)posit<12,4>");
