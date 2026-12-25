@@ -464,6 +464,9 @@ posit<nbits, es, bt>& construct(bool s, const positRegime<nbits, es, bt>& r, con
 	return p;
 }
 
+// whether an operation is nothing but its result: no exception to throw, no trace to print
+#define POSIT_INLINE_OPERATORS (!POSIT_THROW_ARITHMETIC_EXCEPTION && !POSIT_TRACE_ENABLED)
+
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // class posit represents posit numbers of arbitrary configuration and their basic arithmetic operations (add/sub, mul/div)
 template<unsigned _nbits, unsigned _es, typename bt = std::uint8_t>
@@ -690,8 +693,57 @@ public:
 		return tmp;
 	}
 
+	// An operator is a few instructions that the compiler puts in place of the operation, however often it occurs, and
+	// where they do not apply a call of a function that serves all configurations.
+	POSIT_NATIVE_INLINE constexpr posit& operator+=(const posit& rhs) {
+#if POSIT_INLINE_OPERATORS
+		if constexpr (posit_native::supported<nbits, es>) {
+			if (!std::is_constant_evaluated()) return setbits(posit_native::add<nbits, es>(code(), rhs.code()));
+		}
+#endif
+		return add_to_this(rhs);
+	}
+	constexpr posit& operator+=(double rhs) {
+		return *this += posit<nbits, es, bt>(rhs);
+	}
+	POSIT_NATIVE_INLINE constexpr posit& operator-=(const posit& rhs) {
+#if POSIT_INLINE_OPERATORS
+		if constexpr (posit_native::supported<nbits, es>) {
+			if (!std::is_constant_evaluated()) return setbits(posit_native::sub<nbits, es>(code(), rhs.code()));
+		}
+#endif
+		return add_to_this(-rhs);
+	}
+	constexpr posit& operator-=(double rhs) {
+		return *this -= posit<nbits, es, bt>(rhs);
+	}
+	POSIT_NATIVE_INLINE constexpr posit& operator*=(const posit& rhs) {
+		static_assert(fhbits > 0, "posit configuration does not support multiplication");
+#if POSIT_INLINE_OPERATORS
+		if constexpr (posit_native::supported<nbits, es>) {
+			if (!std::is_constant_evaluated()) return setbits(posit_native::mul<nbits, es>(code(), rhs.code()));
+		}
+#endif
+		return multiply_this(rhs);
+	}
+	constexpr posit& operator*=(double rhs) {
+		return *this *= posit<nbits, es, bt>(rhs);
+	}
+	POSIT_NATIVE_INLINE constexpr posit& operator/=(const posit& rhs) {
+#if POSIT_INLINE_OPERATORS
+		if constexpr (posit_native::supported<nbits, es>) {
+			if (!std::is_constant_evaluated()) return setbits(posit_native::div<nbits, es>(code(), rhs.code()));
+		}
+#endif
+		return divide_this(rhs);
+	}
+	constexpr posit& operator/=(double rhs) {
+		return *this /= posit<nbits, es, bt>(rhs);
+	}
+
+private:
 	// we model a hw pipeline with register assignments, functional block, and conversion
-	constexpr posit& operator+=(const posit& rhs) {
+	constexpr posit& add_to_this(const posit& rhs) {
 #if POSIT_TRACE_ENABLED
 		if constexpr (_trace_add) std::cout << "---------------------- ADD -------------------" << std::endl;
 #endif
@@ -740,22 +792,7 @@ public:
 		}
 		return *this;                
 	}
-	constexpr posit& operator+=(double rhs) {
-		return *this += posit<nbits, es, bt>(rhs);
-	}
-	constexpr posit& operator-=(const posit& rhs) {
-#if !POSIT_THROW_ARITHMETIC_EXCEPTION && !POSIT_TRACE_ENABLED
-		if constexpr (posit_native::supported<nbits, es>) {
-			if (!std::is_constant_evaluated()) return setbits(posit_native::sub<nbits, es>(code(), rhs.code()));
-		}
-#endif
-		return *this += (-rhs);
-	}
-	constexpr posit& operator-=(double rhs) {
-		return *this -= posit<nbits, es, bt>(rhs);
-	}
-	constexpr posit& operator*=(const posit& rhs) {
-		static_assert(fhbits > 0, "posit configuration does not support multiplication");
+	constexpr posit& multiply_this(const posit& rhs) {
 #if POSIT_TRACE_ENABLED
 		if constexpr (_trace_mul) std::cout << "---------------------- MUL -------------------" << std::endl;
 #endif
@@ -802,10 +839,7 @@ public:
 		}
 		return *this;
 	}
-	constexpr posit& operator*=(double rhs) {
-		return *this *= posit<nbits, es, bt>(rhs);
-	}
-	constexpr posit& operator/=(const posit& rhs) {
+	constexpr posit& divide_this(const posit& rhs) {
 #if POSIT_TRACE_ENABLED
 		if constexpr (_trace_div) std::cout << "---------------------- DIV -------------------" << std::endl;
 #endif
@@ -873,9 +907,7 @@ public:
 
 		return *this;
 	}
-	constexpr posit& operator/=(double rhs) {
-		return *this /= posit<nbits, es, bt>(rhs);
-	}
+public:
 	
 	// 1 / x, rounded once: the division path, which also gives NaR for 0 and NaR (#2070). The
 	// old bespoke reciprocal no longer compiled: it used helpers blockbinary had dropped.
@@ -2038,25 +2070,25 @@ constexpr inline bool operator>=(const posit<nbits, es, bt>& lhs, const posit<nb
 // posit - posit binary arithmetic operators
 // BINARY ADDITION
 template<unsigned nbits, unsigned es, typename bt>
-constexpr inline posit<nbits, es, bt> operator+(const posit<nbits, es, bt>& lhs, const posit<nbits, es, bt>& rhs) {
+POSIT_NATIVE_INLINE constexpr posit<nbits, es, bt> operator+(const posit<nbits, es, bt>& lhs, const posit<nbits, es, bt>& rhs) {
 	posit<nbits, es, bt> sum = lhs;
 	return sum += rhs;
 }
 // BINARY SUBTRACTION
 template<unsigned nbits, unsigned es, typename bt>
-constexpr inline posit<nbits, es, bt> operator-(const posit<nbits, es, bt>& lhs, const posit<nbits, es, bt>& rhs) {
+POSIT_NATIVE_INLINE constexpr posit<nbits, es, bt> operator-(const posit<nbits, es, bt>& lhs, const posit<nbits, es, bt>& rhs) {
 	posit<nbits, es, bt> diff = lhs;
 	return diff -= rhs;
 }
 // BINARY MULTIPLICATION
 template<unsigned nbits, unsigned es, typename bt>
-constexpr inline posit<nbits, es, bt> operator*(const posit<nbits, es, bt>& lhs, const posit<nbits, es, bt>& rhs) {
+POSIT_NATIVE_INLINE constexpr posit<nbits, es, bt> operator*(const posit<nbits, es, bt>& lhs, const posit<nbits, es, bt>& rhs) {
 	posit<nbits, es, bt> mul = lhs;
 	return mul *= rhs;
 }
 // BINARY DIVISION
 template<unsigned nbits, unsigned es, typename bt>
-constexpr inline posit<nbits, es, bt> operator/(const posit<nbits, es, bt>& lhs, const posit<nbits, es, bt>& rhs) {
+POSIT_NATIVE_INLINE constexpr posit<nbits, es, bt> operator/(const posit<nbits, es, bt>& lhs, const posit<nbits, es, bt>& rhs) {
 	posit<nbits, es, bt> ratio(lhs);
 	return ratio /= rhs;
 }
