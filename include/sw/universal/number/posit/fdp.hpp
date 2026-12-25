@@ -14,6 +14,7 @@
 #include <cassert>
 #include <universal/number/quire/quire.hpp>  // generalized quire
 #include <universal/number/posit/posit_word.hpp>
+#include <universal/number/posit/batch/scalar_sums.hpp>
 
 namespace sw { namespace universal {
 
@@ -177,25 +178,40 @@ void fdp_qc(Qy& sum_of_products, size_t n,
 	}
 }
 
+/// The sum of x[i incx] y[i incy] over i < count in a quire, rounded once. All indices are valid
+template<typename Scalar, typename Vector>
+POSIT_NATIVE_COLD Scalar fdp_in_quire(size_t count, const Vector& x, size_t incx, const Vector& y, size_t incy) {
+	quire<Scalar> q;
+	for (size_t i = 0; i < count; ++i) q += quire_mul(x[i * incx], y[i * incy]);
+	return quire_resolve(q);
+}
+
+/// The same result: doubles find it nearly always, see scalar_sums.hpp
+template<typename Scalar, typename Vector>
+inline Scalar fdp_of_valid(size_t count, const Vector& x, size_t incx, const Vector& y, size_t incy) {
+	constexpr unsigned nbits = Scalar::nbits, es = Scalar::es;
+	if constexpr (posit_sums::supported<nbits, es>) {
+		posit_sums::code result;
+		if (posit_sums::sum_of_products<nbits, es>(count, posit_sums::line_of<nbits, es>([&](size_t i) { return x[i * incx].code(); }),
+			posit_sums::line_of<nbits, es>([&](size_t i) { return y[i * incy].code(); }), result)) return Scalar().setbits(result);
+	}
+	return fdp_in_quire<Scalar>(count, x, incx, y, incy);
+}
+
 /// Resolved fused dot product with stride.
 template<typename Vector>
 enable_if_posit<typename Vector::value_type, typename Vector::value_type>
 fdp_stride(size_t n, const Vector& x, size_t incx, const Vector& y, size_t incy) {
 	using Scalar = typename Vector::value_type;
-	quire<Scalar> q;
 
 	if (n == 0) return Scalar(0);
 	// a zero stride or an index past either vector gives NaR, in every build (#2071)
 	Scalar nar;
 	nar.setnar();
 	if (incx == 0 || incy == 0) return nar;
-	size_t ix, iy;
-	for (ix = 0, iy = 0; ix < n && iy < n; ix += incx, iy += incy) {
-		if (ix >= x.size() || iy >= y.size()) return nar;
-		q += quire_mul(x[ix], y[iy]);
-	}
-
-	return quire_resolve(q);
+	const size_t last = (n - 1) / (incx > incy ? incx : incy);
+	if (last * incx >= x.size() || last * incy >= y.size()) return nar;
+	return fdp_of_valid<Scalar>(last + 1, x, incx, y, incy);
 }
 
 /// Resolved fused dot product with unit stride.
@@ -203,17 +219,12 @@ template<typename Vector>
 enable_if_posit<typename Vector::value_type, typename Vector::value_type>
 fdp(const Vector& x, const Vector& y) {
 	using Scalar = typename Vector::value_type;
-	quire<Scalar> q;
 
 	size_t n = size(x);
 	// a y shorter than x gives NaR, in every build (#2071): the assert vanished under NDEBUG and the
 	// loop read past y
 	if (n > size(y)) { Scalar nar; nar.setnar(); return nar; }
-	for (size_t i = 0; i < n; ++i) {
-		q += quire_mul(x[i], y[i]);
-	}
-
-	return quire_resolve(q);
+	return fdp_of_valid<Scalar>(n, x, 1, y, 1);
 }
 
 }} // namespace sw::universal
