@@ -159,7 +159,8 @@ public:
 			return *this;
 		}
 #endif
-		place_blocktriple(rhs);
+		if constexpr (blocktriple<fbits, op, bt>::bfbits <= 64u) accumulate(rhs.significand_ull(), accu_base_offset(rhs), _sign);
+		else place_blocktriple(rhs);
 		return *this;
 	}
 	// ////////////////////////////////////////////////////////////////
@@ -451,13 +452,31 @@ public:
 		return (limb & mask) != 0;
 	}
 
-	/// The leading 64 bits of the nonzero accumulator, its leading bit at bit 63, and whether
-	/// any bit below them is set. s is the scale of the leading bit, scale().
-	void leading_bits(int s, std::uint64_t& m, bool& sticky) const {
-		const int top = s + static_cast<int>(radix_point);
-		m = window64(top - 63);
-		sticky = (top - 64 >= 0) && anyAfter(static_cast<unsigned>(top - 64));
+	/// The leading 64 bits of the accumulator, its leading bit at bit 63, whether any bit below
+	/// them is set, and the scale s of the leading bit, in one pass from the top. False for zero
+	bool find_leading_bits(int& s, std::uint64_t& m, bool& sticky) const noexcept {
+		constexpr int B = static_cast<int>(bitsInLimb);
+		int b = static_cast<int>(accumulator_type::nrBlocks) - 1;
+		while (b >= 0 && _accu.block(static_cast<unsigned>(b)) == 0) --b;
+		if (b < 0) return false;
+		std::uint64_t limb = static_cast<std::uint64_t>(_accu.block(static_cast<unsigned>(b)));
+		int room = std::countl_zero(limb);           // the bits of m that the limbs behind have to fill
+		s = b * B + 63 - room - static_cast<int>(radix_point);
+		m = limb << room;
+		limb = 0;
+		while (room > 0 && --b >= 0) {
+			limb = static_cast<std::uint64_t>(_accu.block(static_cast<unsigned>(b)));
+			room -= B;
+			if (room >= 0) { m |= limb << room; limb = 0; }
+			else { m |= limb >> -room; limb <<= 64 + room; }
+		}
+		// what is left of the last limb, or anything in those below
+		while (limb == 0 && --b >= 0) limb = static_cast<std::uint64_t>(_accu.block(static_cast<unsigned>(b)));
+		sticky = (limb != 0);
+		return true;
 	}
+	/// The same for a nonzero accumulator; s is the scale of the leading bit, scale().
+	void leading_bits(int s, std::uint64_t& m, bool& sticky) const noexcept { find_leading_bits(s, m, sticky); }
 
 	// ////////////////////////////////////////////////////////////////=
 	// Modifiers

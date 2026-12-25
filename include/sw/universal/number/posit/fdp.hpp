@@ -81,20 +81,21 @@ quire_resolve(const quire<posit<nbits, es, bt>, capacity, LimbType>& q) {
 	Scalar result;
 	if (q.isnar()) { result.setnar(); return result; }  // NaR propagated through the accumulator (#1226); an infinity too, posit has none (#2019)
 	if (q.isoverflow()) return Scalar(q.sign() ? SpecificValue::maxneg : SpecificValue::maxpos);   // a sum past the accumulator saturates (#2094)
+	if constexpr (posit_word::supported<nbits, es>) {
+		// one word at the leading bit decides, with a sticky bit for all below it
+		int s;
+		std::uint64_t m;
+		bool sticky;
+		if (q.find_leading_bits(s, m, sticky)) result.setbits(posit_word::from_fields<nbits, es>(q.sign(), s, (m << 1) | std::uint64_t(sticky)));
+		else result.setzero();
+		return result;
+	}
 	if (q.iszero()) {
 		result.setzero();
 		return result;
 	}
 
 	int s = q.scale();
-	if constexpr (posit_word::supported<nbits, es>) {
-		// one word at the leading bit decides, with a sticky bit for all below it
-		std::uint64_t m;
-		bool sticky;
-		q.leading_bits(s, m, sticky);
-		result.setbits(posit_word::from_fields<nbits, es>(q.sign(), s, (m << 1) | std::uint64_t(sticky)));
-		return result;
-	}
 	constexpr unsigned qrange = quire_traits<Scalar>::range;
 	constexpr unsigned rp = quire_traits<Scalar>::radix_point;
 
