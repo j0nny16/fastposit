@@ -54,27 +54,20 @@ namespace sw { namespace universal { namespace posit_batch {
 				offsets(b_column.data(), K, b.row_step);
 				offsets(out_row.data(), rows, std::ptrdiff_t(out_step));
 				std::size_t done = 0;                                  // columns
+				offsets(a_row.data(), rows, a.row_step);
+				offsets(a_column.data(), K, a.column_step);
 				if constexpr (nbits == 8u && es <= 2u) {
-					offsets(a_row.data(), rows, a.row_step);
-					offsets(a_column.data(), K, a.column_step);
 					done = integer_multiply<es, bt, Posit>({ a.data, a_row.data(), a_column.data() }, range_a, rows, { b.data, b_row.data(), b_column.data() }, range_b, columns, K,
 						c, { out, out_row.data(), 1 });
 					if (done == columns) return;
 				}
-				offsets(a_row.data(), rows, std::ptrdiff_t(K));
-				offsets(a_column.data(), K, 1);
+				const operand<Posit> A{ a.data, a_row.data(), a_column.data() }, B{ b.data, b_row.data() + done, b_column.data() };
+				const Posit* const rest_of_c = c != nullptr ? c + done : nullptr;
+				const destination<Posit> to{ out + done, out_row.data(), 1 };
 				const auto run = [&](auto real) {
 					using Real = decltype(real);
-					buffer<Real> x(rows * K);
-					std::vector<Posit> line(a.column_step == 1 ? 0u : K);
-					for (std::size_t i = 0; i < rows; ++i) {
-						const Posit* from = a.data + std::ptrdiff_t(i) * a.row_step;
-						if (a.column_step != 1) { for (std::size_t k = 0; k < K; ++k) line[k] = from[std::ptrdiff_t(k) * a.column_step]; from = line.data(); }
-						decode(from, K, x.data() + i * K);
-					}
-					const operand<Real> A{ x.data(), a_row.data(), a_column.data() };
-					const operand<Posit> B{ b.data, b_row.data() + done, b_column.data() };
-					multiply_native(A, range_a, rows, B, range_b, columns - done, K, c != nullptr ? c + done : nullptr, { out + done, out_row.data(), 1 });
+					if (rows <= 256u) multiply_native<Real>(A, range_a, rows, B, range_b, columns - done, K, rest_of_c, to);
+					else products<nbits, es, bt, Real>(B, range_b, columns - done, K, rest_of_c).run(A, range_a, 0, rows, to);
 				};
 				if constexpr (nbits == 8u) {
 					// twice as many sums at a time, if floats hold them exactly

@@ -19,6 +19,7 @@
 #include <new>
 #include <type_traits>
 #include <utility>
+#include <universal/number/posit/posit_native.hpp>
 #include <universal/number/posit/batch/vector_codec.hpp>
 
 namespace sw { namespace universal { namespace posit_batch {
@@ -217,6 +218,96 @@ namespace sw { namespace universal { namespace posit_batch {
 	/// how many entries there were, and how many of them stages 0 and 1 left open, for tests and tuning
 	struct statistics { std::uint64_t entries = 0, compensated = 0; };
 
+	/// Eight arrays of eight encodings, from[i][j], as to[j * step + i], step counted in encodings
+	template<unsigned nbits>
+	POSIT_AVX2_INLINE void transpose_eight(const void* const* from, void* to, std::ptrdiff_t step) noexcept {
+		unsigned char* const out = static_cast<unsigned char*>(to);
+		step *= std::ptrdiff_t(nbits / 8u);
+		if constexpr (nbits == 8u) {
+			const auto pair = [&](std::size_t i) POSIT_AVX2 {
+				return _mm_unpacklo_epi8(_mm_loadl_epi64(static_cast<const __m128i*>(from[i])), _mm_loadl_epi64(static_cast<const __m128i*>(from[i + 1])));
+			};
+			const __m128i a0 = pair(0), a1 = pair(2), a2 = pair(4), a3 = pair(6);
+			const __m128i b0 = _mm_unpacklo_epi16(a0, a1), b1 = _mm_unpackhi_epi16(a0, a1), b2 = _mm_unpacklo_epi16(a2, a3), b3 = _mm_unpackhi_epi16(a2, a3);
+			const __m128i c[4] = { _mm_unpacklo_epi32(b0, b2), _mm_unpackhi_epi32(b0, b2), _mm_unpacklo_epi32(b1, b3), _mm_unpackhi_epi32(b1, b3) };
+			for (std::ptrdiff_t i = 0; i < 4; ++i) {
+				_mm_storel_epi64(reinterpret_cast<__m128i*>(out + 2 * i * step), c[i]);
+				_mm_storeh_pd(reinterpret_cast<double*>(out + (2 * i + 1) * step), _mm_castsi128_pd(c[i]));
+			}
+		}
+		else if constexpr (nbits == 16u) {
+			__m128i a[8], b[8];
+			for (std::size_t i = 0; i < 4; ++i) {
+				const __m128i x = _mm_loadu_si128(static_cast<const __m128i*>(from[2 * i])), y = _mm_loadu_si128(static_cast<const __m128i*>(from[2 * i + 1]));
+				a[i] = _mm_unpacklo_epi16(x, y); a[i + 4] = _mm_unpackhi_epi16(x, y);
+			}
+			for (std::size_t i = 0; i < 8; i += 4) {
+				b[i]     = _mm_unpacklo_epi32(a[i], a[i + 1]); b[i + 1] = _mm_unpackhi_epi32(a[i], a[i + 1]);
+				b[i + 2] = _mm_unpacklo_epi32(a[i + 2], a[i + 3]); b[i + 3] = _mm_unpackhi_epi32(a[i + 2], a[i + 3]);
+			}
+			for (std::ptrdiff_t i = 0; i < 4; ++i) {
+				const std::ptrdiff_t g = (i / 2) * 4 + i % 2;
+				_mm_storeu_si128(reinterpret_cast<__m128i*>(out + 2 * i * step), _mm_unpacklo_epi64(b[g], b[g + 2]));
+				_mm_storeu_si128(reinterpret_cast<__m128i*>(out + (2 * i + 1) * step), _mm_unpackhi_epi64(b[g], b[g + 2]));
+			}
+		}
+		else {
+			__m256i a[8], b[8];
+			for (std::size_t i = 0; i < 8; i += 2) {
+				const __m256i x = _mm256_loadu_si256(static_cast<const __m256i*>(from[i])), y = _mm256_loadu_si256(static_cast<const __m256i*>(from[i + 1]));
+				a[i] = _mm256_unpacklo_epi32(x, y); a[i + 1] = _mm256_unpackhi_epi32(x, y);
+			}
+			for (std::size_t i = 0; i < 8; i += 4) {
+				b[i]     = _mm256_unpacklo_epi64(a[i], a[i + 2]);     b[i + 1] = _mm256_unpackhi_epi64(a[i], a[i + 2]);
+				b[i + 2] = _mm256_unpacklo_epi64(a[i + 1], a[i + 3]); b[i + 3] = _mm256_unpackhi_epi64(a[i + 1], a[i + 3]);
+			}
+			for (std::ptrdiff_t i = 0; i < 4; ++i) {
+				_mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i * step), _mm256_permute2x128_si256(b[i], b[i + 4], 0x20));
+				_mm256_storeu_si256(reinterpret_cast<__m256i*>(out + (i + 4) * step), _mm256_permute2x128_si256(b[i], b[i + 4], 0x31));
+			}
+		}
+	}
+
+	// whether the places column[k] are neighbors
+	inline bool are_neighbors(const std::ptrdiff_t* column, std::size_t K) noexcept {
+		for (std::size_t k = 1; k < K; ++k) if (column[k] != column[0] + std::ptrdiff_t(k)) return false;
+		return true;
+	}
+
+	/// The terms k < K of the first of `rows` rows of an operand as lines, `stride` numbers apart: of eight rows if they lie
+	/// side by side in memory, such as the patches of an image around neighboring pixels, else of one. Returns how many. Doubles
+	/// become floats: for values of 8 bits
+	template<typename T, typename Line>
+	POSIT_AVX2 inline std::size_t collect_lines(const T* data, const std::ptrdiff_t* row, std::size_t rows, const std::ptrdiff_t* column, std::size_t K, Line* lines, std::size_t stride) noexcept {
+		const T* const from = data + row[0];
+		if (rows < 8u || !are_neighbors(row, 8u)) {
+			for (std::size_t k = 0; k < K; ++k) lines[k] = Line(from[column[k]]);
+			return 1;
+		}
+		std::size_t k = 0;
+		for (; k + 8u <= K; k += 8u) {
+			const void* eight_rows[8];
+			if constexpr (std::is_same_v<T, double>) {
+				static_assert(std::is_same_v<Line, float>);
+				alignas(32) float narrow[64];
+				for (std::size_t i = 0; i < 8u; ++i) {
+					const double* const x = from + column[k + i];
+					_mm_store_ps(narrow + 8 * i, _mm256_cvtpd_ps(_mm256_loadu_pd(x)));
+					_mm_store_ps(narrow + 8 * i + 4, _mm256_cvtpd_ps(_mm256_loadu_pd(x + 4)));
+					eight_rows[i] = narrow + 8 * i;
+				}
+				transpose_eight<32>(eight_rows, lines + k, std::ptrdiff_t(stride));
+			}
+			else {
+				static_assert(std::is_same_v<Line, T>);
+				for (std::size_t i = 0; i < 8u; ++i) eight_rows[i] = from + column[k + i];
+				transpose_eight<8 * sizeof(T)>(eight_rows, lines + k, std::ptrdiff_t(stride));
+			}
+		}
+		for (; k < K; ++k) for (std::size_t r = 0; r < 8u; ++r) lines[r * stride + k] = Line(from[column[k] + std::ptrdiff_t(r)]);
+		return 8;
+	}
+
 	///////////////////////////////////////////////////////////////////
 	///   one dot product, exactly or nearly
 
@@ -278,19 +369,49 @@ namespace sw { namespace universal { namespace posit_batch {
 	template<unsigned nbits, unsigned es, typename bt>
 	inline double native(const posit<nbits, es, bt>& x) noexcept { return double(x); }
 
-	/// c + the sum over k < K of a[a_column[k]] b[b_column[k]]
+	/// The terms of one line of an operand, read as doubles, up to 64 at a time: x[column[k]]
+	template<typename T>
+	class terms_of {
+	public:
+		terms_of(const T* x, const std::ptrdiff_t* column, std::size_t K) noexcept : x_(x), column_(column), neighbors_(are_neighbors(column, K)) {}
+		POSIT_AVX2 void read(std::size_t k, std::size_t n, double* to) const noexcept {
+			if constexpr (std::is_floating_point_v<T>) { for (std::size_t i = 0; i < n; ++i) to[i] = double(x_[column_[k + i]]); }
+			else if (neighbors_) decode(x_ + column_[k], n, to);
+			else {
+				T codes[64];
+				for (std::size_t i = 0; i < n; ++i) std::memcpy(static_cast<void*>(codes + i), x_ + column_[k + i], sizeof(T));
+				decode(codes, n, to);
+			}
+		}
+	private:
+		const T* x_;
+		const std::ptrdiff_t* column_;
+		bool neighbors_;
+	};
+	/// The same for native numbers with a constant step
+	template<typename Real>
+	class terms_apart {
+	public:
+		terms_apart(const Real* x, std::size_t step) noexcept : x_(x), step_(step) {}
+		void read(std::size_t k, std::size_t n, double* to) const noexcept { for (std::size_t i = 0; i < n; ++i) to[i] = double(x_[(k + i) * step_]); }
+	private:
+		const Real* x_;
+		std::size_t step_;
+	};
+
+	/// c + the sum over k < K of a(k) b(k)
 	template<bool exact_products, typename A, typename B>
-	POSIT_AVX2 inline expansion compensated_dot(const A* a, const std::ptrdiff_t* a_column, const B* b, const std::ptrdiff_t* b_column, std::size_t K, double c) noexcept {
+	POSIT_AVX2 inline expansion compensated_dot(const A& a, const B& b, std::size_t K, double c) noexcept {
 		compensated_sum<exact_products> sum;
 		constexpr std::size_t step = compensated_sum<exact_products>::step;
-		alignas(32) double x[step], y[step];
-		for (std::size_t k = 0; k < K; k += step) {
-			for (std::size_t i = 0; i < step; ++i) {
-				const bool inside = k + i < K;
-				x[i] = inside ? native(a[a_column[k + i]]) : 0.0;
-				y[i] = inside ? native(b[b_column[k + i]]) : 0.0;
-			}
-			sum.add(x, y);
+		static_assert(64u % step == 0u);
+		alignas(32) double x[64], y[64];
+		for (std::size_t k = 0; k < K; k += 64u) {
+			const std::size_t n = std::min<std::size_t>(K - k, 64u);
+			a.read(k, n, x);
+			b.read(k, n, y);
+			for (std::size_t i = n; i % step != 0u; ++i) x[i] = y[i] = 0.0;
+			for (std::size_t i = 0; i < n; i += step) sum.add(x + i, y + i);
 		}
 		return sum.total(c);
 	}
@@ -316,68 +437,39 @@ namespace sw { namespace universal { namespace posit_batch {
 
 	/// one entry by stages 2 and 3
 	template<unsigned nbits, unsigned es, typename bt, typename A, typename B>
-	inline posit<nbits, es, bt> settle_dot(const A* a, const std::ptrdiff_t* a_column, const B* b, const std::ptrdiff_t* b_column, std::size_t K, const posit<nbits, es, bt>& c) {
+	inline posit<nbits, es, bt> settle_terms(const A& a, const B& b, std::size_t K, const posit<nbits, es, bt>& c) {
 		using Posit = posit<nbits, es, bt>;
 		Posit result;
-		if (settle(compensated_dot<(nbits <= 16u)>(a, a_column, b, b_column, K, double(c)), result)) return result;
+		const expansion sum = compensated_dot<(nbits <= 16u)>(a, b, K, double(c));
+		if (settle(sum, result)) return result;
+		double x[64], y[64];
+		if (sum.hi != sum.hi) {
+			// a NaR makes the sum NaR, unless its factor is 0
+			if (c.isnar()) return c;
+			for (std::size_t k = 0; k < K; k += 64u) {
+				const std::size_t n = std::min<std::size_t>(K - k, 64u);
+				a.read(k, n, x);
+				b.read(k, n, y);
+				for (std::size_t i = 0; i < n; ++i) if ((x[i] != x[i] && y[i] != 0.0) || (y[i] != y[i] && x[i] != 0.0)) return Posit(SpecificValue::nar);
+			}
+		}
 		quire<Posit> q;
 		q = c;
-		for (std::size_t k = 0; k < K; ++k) q += quire_mul(Posit(a[a_column[k]]), Posit(b[b_column[k]]));
+		for (std::size_t k = 0; k < K; k += 64u) {
+			const std::size_t n = std::min<std::size_t>(K - k, 64u);
+			a.read(k, n, x);
+			b.read(k, n, y);
+			for (std::size_t i = 0; i < n; ++i) q += quire_mul(Posit(x[i]), Posit(y[i]));
+		}
 		return quire_resolve(q);
+	}
+	template<unsigned nbits, unsigned es, typename bt, typename A, typename B>
+	inline posit<nbits, es, bt> settle_dot(const A* a, const std::ptrdiff_t* a_column, const B* b, const std::ptrdiff_t* b_column, std::size_t K, const posit<nbits, es, bt>& c) {
+		return settle_terms(terms_of<A>(a, a_column, K), terms_of<B>(b, b_column, K), K, c);
 	}
 
 	///////////////////////////////////////////////////////////////////
 	///   sums to posits
-
-	/// Eight arrays of eight encodings, from[i][j], as to[j * step + i], step counted in encodings
-	template<unsigned nbits>
-	POSIT_AVX2_INLINE void transpose_eight(const void* const* from, void* to, std::ptrdiff_t step) noexcept {
-		unsigned char* const out = static_cast<unsigned char*>(to);
-		step *= std::ptrdiff_t(nbits / 8u);
-		if constexpr (nbits == 8u) {
-			const auto pair = [&](std::size_t i) POSIT_AVX2 {
-				return _mm_unpacklo_epi8(_mm_loadl_epi64(static_cast<const __m128i*>(from[i])), _mm_loadl_epi64(static_cast<const __m128i*>(from[i + 1])));
-			};
-			const __m128i a0 = pair(0), a1 = pair(2), a2 = pair(4), a3 = pair(6);
-			const __m128i b0 = _mm_unpacklo_epi16(a0, a1), b1 = _mm_unpackhi_epi16(a0, a1), b2 = _mm_unpacklo_epi16(a2, a3), b3 = _mm_unpackhi_epi16(a2, a3);
-			const __m128i c[4] = { _mm_unpacklo_epi32(b0, b2), _mm_unpackhi_epi32(b0, b2), _mm_unpacklo_epi32(b1, b3), _mm_unpackhi_epi32(b1, b3) };
-			for (std::ptrdiff_t i = 0; i < 4; ++i) {
-				_mm_storel_epi64(reinterpret_cast<__m128i*>(out + 2 * i * step), c[i]);
-				_mm_storeh_pd(reinterpret_cast<double*>(out + (2 * i + 1) * step), _mm_castsi128_pd(c[i]));
-			}
-		}
-		else if constexpr (nbits == 16u) {
-			__m128i a[8], b[8];
-			for (std::size_t i = 0; i < 4; ++i) {
-				const __m128i x = _mm_loadu_si128(static_cast<const __m128i*>(from[2 * i])), y = _mm_loadu_si128(static_cast<const __m128i*>(from[2 * i + 1]));
-				a[i] = _mm_unpacklo_epi16(x, y); a[i + 4] = _mm_unpackhi_epi16(x, y);
-			}
-			for (std::size_t i = 0; i < 8; i += 4) {
-				b[i]     = _mm_unpacklo_epi32(a[i], a[i + 1]); b[i + 1] = _mm_unpackhi_epi32(a[i], a[i + 1]);
-				b[i + 2] = _mm_unpacklo_epi32(a[i + 2], a[i + 3]); b[i + 3] = _mm_unpackhi_epi32(a[i + 2], a[i + 3]);
-			}
-			for (std::ptrdiff_t i = 0; i < 4; ++i) {
-				const std::ptrdiff_t g = (i / 2) * 4 + i % 2;
-				_mm_storeu_si128(reinterpret_cast<__m128i*>(out + 2 * i * step), _mm_unpacklo_epi64(b[g], b[g + 2]));
-				_mm_storeu_si128(reinterpret_cast<__m128i*>(out + (2 * i + 1) * step), _mm_unpackhi_epi64(b[g], b[g + 2]));
-			}
-		}
-		else {
-			__m256i a[8], b[8];
-			for (std::size_t i = 0; i < 8; i += 2) {
-				const __m256i x = _mm256_loadu_si256(static_cast<const __m256i*>(from[i])), y = _mm256_loadu_si256(static_cast<const __m256i*>(from[i + 1]));
-				a[i] = _mm256_unpacklo_epi32(x, y); a[i + 1] = _mm256_unpackhi_epi32(x, y);
-			}
-			for (std::size_t i = 0; i < 8; i += 4) {
-				b[i]     = _mm256_unpacklo_epi64(a[i], a[i + 2]);     b[i + 1] = _mm256_unpackhi_epi64(a[i], a[i + 2]);
-				b[i + 2] = _mm256_unpacklo_epi64(a[i + 1], a[i + 3]); b[i + 3] = _mm256_unpackhi_epi64(a[i + 1], a[i + 3]);
-			}
-			for (std::ptrdiff_t i = 0; i < 4; ++i) {
-				_mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i * step), _mm256_permute2x128_si256(b[i], b[i + 4], 0x20));
-				_mm256_storeu_si256(reinterpret_cast<__m256i*>(out + (i + 4) * step), _mm256_permute2x128_si256(b[i], b[i + 4], 0x31));
-			}
-		}
-	}
 
 	/// out(i, j) = encodings[i * stride + j] for i < rows, j < columns
 	template<typename Posit>
@@ -385,7 +477,10 @@ namespace sw { namespace universal { namespace posit_batch {
 		constexpr unsigned nbits = sizeof(Posit) * 8u;
 		const std::ptrdiff_t* const row = out.row;
 		if (out.column == 1) {
-			for (std::size_t i = 0; i < rows; ++i) std::memcpy(static_cast<void*>(out.data + row[i]), encodings + i * stride, columns * sizeof(Posit));
+			const std::size_t bytes = columns * sizeof(Posit);
+			if (bytes == 16u) for (std::size_t i = 0; i < rows; ++i) _mm_storeu_si128(reinterpret_cast<__m128i*>(out.data + row[i]), _mm_loadu_si128(reinterpret_cast<const __m128i*>(encodings + i * stride)));
+			else if (bytes == 32u) for (std::size_t i = 0; i < rows; ++i) _mm256_storeu_si256(reinterpret_cast<__m256i*>(out.data + row[i]), _mm256_loadu_si256(reinterpret_cast<const __m256i*>(encodings + i * stride)));
+			else for (std::size_t i = 0; i < rows; ++i) std::memcpy(static_cast<void*>(out.data + row[i]), encodings + i * stride, bytes);
 			return;
 		}
 		// neighbouring rows, such as the pixels of an image, go out column by column
@@ -405,52 +500,93 @@ namespace sw { namespace universal { namespace posit_batch {
 		for (; i < rows; ++i) for (std::size_t j = 0; j < columns; ++j) out.data[row[i] + std::ptrdiff_t(j) * out.column] = encodings[i * stride + j];
 	}
 
+	// Rounding by one addition, as in posit_native.hpp: the number to add to a double, by its sign and exponent. The sum has the
+	// encoding in its lowest bits. NaN for infinities and NaN
+	template<unsigned nbits, unsigned es>
+	POSIT_AVX2_INLINE __m256d grid_of(__m256d s) noexcept {
+		// a gather waits for the old value of its register: this one is new, which gcc must not see through
+		__m256i all = _mm256_set1_epi64x(-1);
+		__asm__("" : "+x"(all));
+		const double* const addend = posit_native::rounding<nbits, es>.addend;      // no comma in what may be a macro's argument
+		return _mm256_mask_i64gather_pd(_mm256_setzero_pd(), addend, _mm256_srli_epi64(_mm256_castpd_si256(s), 52), _mm256_castsi256_pd(all), 8);
+	}
+	// the encodings in eight such sums to memory
+	template<unsigned nbits>
+	POSIT_AVX2_INLINE void store_low_bits(void* p, __m256d t0, __m256d t1) noexcept {
+		const __m256i t = _mm256_castps_si256(_mm256_shuffle_ps(_mm256_castpd_ps(t0), _mm256_castpd_ps(t1), 0x88));      // 0 1 4 5  2 3 6 7
+		if constexpr (nbits == 32u) _mm256_storeu_si256(static_cast<__m256i*>(p), _mm256_permute4x64_epi64(t, 0xD8));
+		else {
+			const __m256i low = nbits == 16u ? _mm256_setr_epi8(0, 1, 4, 5, 8, 9, 12, 13, -1, -1, -1, -1, -1, -1, -1, -1, 0, 1, 4, 5, 8, 9, 12, 13, -1, -1, -1, -1, -1, -1, -1, -1)
+			                                 : _mm256_setr_epi8(0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+			const __m256i u = _mm256_shuffle_epi8(t, low);
+			if constexpr (nbits == 16u) _mm_storeu_si128(static_cast<__m128i*>(p), _mm_unpacklo_epi32(_mm256_castsi256_si128(u), _mm256_extracti128_si256(u, 1)));
+			else _mm_storel_epi64(static_cast<__m128i*>(p), _mm_unpacklo_epi16(_mm256_castsi256_si128(u), _mm256_extracti128_si256(u, 1)));
+		}
+	}
+
 	/// The encodings of n exact sums, eight at a time, n rounded up to a multiple of 8
 	template<unsigned nbits, unsigned es, typename Real>
 	POSIT_AVX2 inline void encode_row(const Real* s, std::size_t n, void* encodings) noexcept {
-		for (std::size_t j = 0; j < n; j += 8) eight<nbits, es, lanes_of<Real>>::from(s + j).store(static_cast<unsigned char*>(encodings) + j * (nbits / 8u));
+		unsigned char* const to = static_cast<unsigned char*>(encodings);
+		if constexpr (std::is_same_v<Real, double>) {
+			for (std::size_t j = 0; j < n; j += 8) {
+				const __m256d s0 = _mm256_loadu_pd(s + j), s1 = _mm256_loadu_pd(s + j + 4);
+				store_low_bits<nbits>(to + j * (nbits / 8u), _mm256_add_pd(s0, grid_of<nbits, es>(s0)), _mm256_add_pd(s1, grid_of<nbits, es>(s1)));
+			}
+		}
+		else for (std::size_t j = 0; j < n; j += 8) eight<nbits, es, lanes_of<Real>>::from(s + j).store(to + j * (nbits / 8u));
 	}
 
 	/// The encodings of n exact sums as posits: writes no more than n
 	template<unsigned nbits, unsigned es, typename bt, typename Real>
 	POSIT_AVX2 inline void encode_line(const Real* s, std::size_t n, posit<nbits, es, bt>* out) noexcept {
-		using Eight = eight<nbits, es, lanes_of<Real>>;
-		std::size_t j = 0;
-		for (; j + 8 <= n; j += 8) Eight::from(s + j).store(out + j);
-		if (j < n) {
+		const std::size_t whole = n / 8u * 8u;
+		encode_row<nbits, es>(s, whole, out);
+		if (whole < n) {
 			alignas(32) unsigned char part[nbits];
-			Eight::from(s + j).store(part);
-			std::memcpy(static_cast<void*>(out + j), part, (n - j) * sizeof(*out));
+			encode_row<nbits, es>(s + whole, 8u, part);
+			std::memcpy(static_cast<void*>(out + whole), part, (n - whole) * sizeof(*out));
 		}
 	}
 
-	/// Stage 1 for one row: the encodings of n sums s with error bounds e, eight at a time, n rounded up
-	/// to a multiple of 8. Bit j of open is set for an entry the bound does not settle
+	/// Stage 1 for one row: the encodings of n sums s, each off by at most e[j] row, eight at a time, n rounded up to a multiple of
+	/// 8. Bit j of open is set for an entry the bound does not settle
 	template<unsigned nbits, unsigned es, typename Real>
-	POSIT_AVX2 inline void round_row(const Real* s, const Real* e, std::size_t n, void* encodings, std::uint8_t* open) noexcept {
+	POSIT_AVX2 inline void round_row(const Real* s, const Real* e, Real row, std::size_t n, void* encodings, std::uint8_t* open) noexcept {
 		constexpr std::size_t bytes = nbits / 8u;
-		for (std::size_t j = 0; j < n; j += 8) {
-			__m256i below, above;
-			unsigned finite;
-			if constexpr (std::is_same_v<Real, float>) {
-				const __m256 v = _mm256_loadu_ps(s + j), r = _mm256_loadu_ps(e + j);
-				const __m256 top = _mm256_add_ps(v, r);
-				below = encode_ps<nbits, es>(_mm256_sub_ps(v, r));
-				above = encode_ps<nbits, es>(top);
-				finite = unsigned(_mm256_movemask_ps(_mm256_cmp_ps(_mm256_sub_ps(top, top), _mm256_setzero_ps(), _CMP_EQ_OQ)));
+		unsigned char* const to = static_cast<unsigned char*>(encodings);
+		if constexpr (std::is_same_v<Real, float>) {
+			// both ends of the interval are rounded, perhaps to a number halfway between two posits: a wider interval makes up for it
+			const __m256 factor = _mm256_set1_ps(row), sign = _mm256_set1_ps(-0.0f), wider = _mm256_set1_ps(0x1p-22f);
+			for (std::size_t j = 0; j < n; j += 8) {
+				const __m256 v = _mm256_loadu_ps(s + j), r = _mm256_fmadd_ps(_mm256_loadu_ps(e + j), factor, _mm256_mul_ps(_mm256_andnot_ps(sign, v), wider)), top = _mm256_add_ps(v, r);
+				const __m256i below = encode_ps<nbits, es>(_mm256_sub_ps(v, r)), above = encode_ps<nbits, es>(top);
+				const unsigned finite = unsigned(_mm256_movemask_ps(_mm256_cmp_ps(_mm256_sub_ps(top, top), _mm256_setzero_ps(), _CMP_EQ_OQ)));
+				const unsigned same = unsigned(_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(below, above))));
+				open[j / 8] = std::uint8_t(~(same & finite));
+				store_encodings<nbits>(to + j * bytes, below);
 			}
-			else {
-				const __m256d v0 = _mm256_loadu_pd(s + j), v1 = _mm256_loadu_pd(s + j + 4);
-				const __m256d r0 = _mm256_loadu_pd(e + j), r1 = _mm256_loadu_pd(e + j + 4);
-				const __m256d t0 = _mm256_add_pd(v0, r0), t1 = _mm256_add_pd(v1, r1);
-				below = encode_pd<nbits, es>(_mm256_sub_pd(v0, r0), _mm256_sub_pd(v1, r1));
-				above = encode_pd<nbits, es>(t0, t1);
-				finite = unsigned(_mm256_movemask_pd(_mm256_cmp_pd(_mm256_sub_pd(t0, t0), _mm256_setzero_pd(), _CMP_EQ_OQ)))
-				       | unsigned(_mm256_movemask_pd(_mm256_cmp_pd(_mm256_sub_pd(t1, t1), _mm256_setzero_pd(), _CMP_EQ_OQ))) << 4;
+		}
+		else {
+			const __m256d factor = _mm256_set1_pd(row), sign = _mm256_set1_pd(-0.0), binade = _mm256_castsi256_pd(_mm256_set1_epi64x(std::int64_t(std::uint64_t(0xFFF) << 52)));
+			// The sum, less the grid's number, is s rounded, and s less that is exact. Where posits are evenly spaced, s lies half a
+			// step less this distance away from the next number that is halfway between two posits. Below a power of two the
+			// steps may be shorter, by a factor of up to 8. So a bound that is less than an eighth of half a step settles
+			// these cases, too: the exact sum is then no further below the power of two than half of the shorter step
+			const auto four = [&](const Real* sum, const Real* bound, unsigned& settled) POSIT_AVX2_STEP {
+				const __m256d v = _mm256_loadu_pd(sum), r = _mm256_mul_pd(_mm256_loadu_pd(bound), factor);
+				const __m256d grid = grid_of<nbits, es>(v), t = _mm256_add_pd(v, grid);
+				const __m256d off = _mm256_andnot_pd(sign, _mm256_sub_pd(v, _mm256_sub_pd(t, grid)));
+				const __m256d half = _mm256_mul_pd(_mm256_and_pd(grid, binade), _mm256_set1_pd(0x1p-53)), eighth = _mm256_mul_pd(half, _mm256_set1_pd(0.125));
+				settled = unsigned(_mm256_movemask_pd(_mm256_and_pd(_mm256_cmp_pd(_mm256_add_pd(off, r), half, _CMP_LT_OQ), _mm256_cmp_pd(r, eighth, _CMP_LT_OQ))));
+				return t;
+			};
+			for (std::size_t j = 0; j < n; j += 8) {
+				unsigned low = 0u, high = 0u;
+				const __m256d t0 = four(s + j, e + j, low), t1 = four(s + j + 4, e + j + 4, high);
+				open[j / 8] = std::uint8_t(~(low | high << 4));
+				store_low_bits<nbits>(to + j * bytes, t0, t1);
 			}
-			const unsigned same = unsigned(_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(below, above))));
-			open[j / 8] = std::uint8_t(~(same & finite));
-			store_encodings<nbits>(static_cast<unsigned char*>(encodings) + j * bytes, below);
 		}
 	}
 
@@ -465,11 +601,16 @@ namespace sw { namespace universal { namespace posit_batch {
 		/// s(i, j) = sums[i * stride + j]. bound[j]: the error bound of column j, or null when the sums are exact
 		template<typename Settle>
 		void run(const Real* sums, const Real* bound, std::size_t rows, std::size_t columns, const destination<Posit>& out, std::size_t first_row, statistics* count, Settle&& settle) {
+			run(sums, stride_, bound, nullptr, rows, columns, { out.data, out.row + first_row, out.column }, count, settle);
+		}
+		/// s(i, j) = sums[i * next + j], off by at most bound[j] row_bound[i]
+		template<typename Settle>
+		void run(const Real* sums, std::size_t next, const Real* bound, const Real* row_bound, std::size_t rows, std::size_t columns, const destination<Posit>& out, statistics* count, Settle&& settle) {
 			std::uint64_t settled = 0;
 			for (std::size_t i = 0; i < rows; ++i) {
 				Posit* const e = encodings_.data() + i * stride_;
-				if (bound == nullptr) { encode_row<nbits, es>(sums + i * stride_, columns, e); continue; }
-				round_row<nbits, es>(sums + i * stride_, bound, columns, e, open_.data());
+				if (bound == nullptr) { encode_row<nbits, es>(sums + i * next, columns, e); continue; }
+				round_row<nbits, es>(sums + i * next, bound, row_bound != nullptr ? row_bound[i] : Real(1), columns, e, open_.data());
 				for (std::size_t j8 = 0; j8 * 8 < columns; ++j8) {
 					for (unsigned bits = open_[j8]; bits != 0u; bits &= bits - 1u) {
 						const std::size_t j = 8 * j8 + std::size_t(std::countr_zero(bits));
@@ -479,13 +620,13 @@ namespace sw { namespace universal { namespace posit_batch {
 					}
 				}
 			}
-			write_block(encodings_.data(), stride_, rows, columns, destination<Posit>{ out.data, out.row + first_row, out.column });
+			write_block(encodings_.data(), stride_, rows, columns, out);
 			if (count != nullptr) { count->entries += rows * columns; count->compensated += settled; }
 		}
 
 	private:
 		std::size_t stride_;
-		buffer<Posit> encodings_;
+		buffer<Posit, 1024> encodings_;
 		buffer<std::uint8_t> open_;
 	};
 

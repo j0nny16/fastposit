@@ -71,23 +71,29 @@ namespace sw { namespace universal { namespace posit_batch {
 	inline constexpr int integer_bits = 13;
 
 	/// the logarithm of the step for values of a range that holds more than zeros and no NaR
-	inline int step_of(const extent& range) noexcept { return std::max(std::ilogb(range.unit), std::ilogb(range.largest) + 1 - integer_bits); }
+	template<unsigned es>
+	inline int step_of(const extent& range) noexcept {
+		if constexpr (es == 0u) return -6;                          // minpos: maxpos is 2^12 times as large
+		else return std::max(std::ilogb(range.unit), std::ilogb(range.largest) + 1 - integer_bits);
+	}
 
 	/// The 8-bit posits as integers, multiples of 2^exponent, those that are none rounded to the nearest one. The
 	/// table is one of 128 magnitudes in groups of 16, which a byte shuffle looks up 32 at a time. Every group
-	/// holds the difference (xor) to the one before: a magnitude finds its entry in all groups up to its own
+	/// holds the difference (xor) to the one before: a magnitude finds its entry in all groups up to its own. For es = 0 the
+	/// encodings up to 1 are their own integers, so the table holds the differences to those, and only of larger ones
 	template<unsigned es>
 	class integer_table {
+		static constexpr int first_group = es == 0u ? 4 : 0;
 	public:
 		POSIT_AVX2 integer_table(const extent& range, int exponent) noexcept
 			: exponent_(exponent), step_(power_of_two(exponent)), inverse_(power_of_two(-exponent)), exact_(0) {
 			const float* const value = float_table<es>.value + 128;
-			int groups = 1;
+			int groups = first_group;
 			while (groups < 8 && double(value[16 * groups]) <= range.largest) ++groups;
 			groups_ = groups;
 			const __m256 scale = _mm256_set1_ps(float(inverse_));
 			__m128i low = _mm_setzero_si128(), high = low;
-			for (int g = 0; g < groups; ++g) {
+			for (int g = first_group; g < groups; ++g) {
 				const __m256 f0 = _mm256_mul_ps(_mm256_loadu_ps(value + 16 * g), scale), f1 = _mm256_mul_ps(_mm256_loadu_ps(value + 16 * g + 8), scale);
 				const __m256i i0 = _mm256_cvtps_epi32(f0), i1 = _mm256_cvtps_epi32(f1);
 				const unsigned rounded = unsigned(_mm256_movemask_ps(_mm256_cmp_ps(_mm256_cvtepi32_ps(i0), f0, _CMP_NEQ_UQ)))
@@ -95,7 +101,8 @@ namespace sw { namespace universal { namespace posit_batch {
 				if (rounded != 0u) exact_ = 16 * g + int(std::bit_width(rounded));
 				const __m256i x = _mm256_permute4x64_epi64(_mm256_packs_epi32(i0, i1), 0xD8);
 				const __m256i l = _mm256_and_si256(x, _mm256_set1_epi16(0xFF)), h = _mm256_srli_epi16(x, 8);
-				const __m128i l8 = _mm_packus_epi16(_mm256_castsi256_si128(l), _mm256_extracti128_si256(l, 1));
+				__m128i l8 = _mm_packus_epi16(_mm256_castsi256_si128(l), _mm256_extracti128_si256(l, 1));
+				if constexpr (es == 0u) l8 = _mm_xor_si128(l8, _mm_add_epi8(_mm_set1_epi8(char(16 * g)), _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)));
 				const __m128i h8 = _mm_packus_epi16(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1));
 				_mm_store_si128(reinterpret_cast<__m128i*>(low_[g]), _mm_xor_si128(l8, low));
 				_mm_store_si128(reinterpret_cast<__m128i*>(high_[g]), _mm_xor_si128(h8, high));
@@ -105,9 +112,15 @@ namespace sw { namespace universal { namespace posit_batch {
 
 		/// 32 encodings of magnitudes up to the largest one of the range: those of the bytes 0-7 and 16-23, and the others
 		POSIT_AVX2_INLINE void integers(__m256i codes, __m256i& first, __m256i& second) const noexcept {
-			__m256i m = _mm256_abs_epi8(codes);
-			__m256i low = _mm256_shuffle_epi8(group(low_[0]), m), high = _mm256_shuffle_epi8(group(high_[0]), m);
-			for (int g = 1; g < groups_; ++g) {
+			__m256i m = _mm256_abs_epi8(codes), low, high;
+			if constexpr (es == 0u) {
+				low = m; high = _mm256_setzero_si256();
+				m = _mm256_sub_epi8(m, _mm256_set1_epi8(16 * (first_group - 1)));
+			}
+			else {
+				low = _mm256_shuffle_epi8(group(low_[0]), m); high = _mm256_shuffle_epi8(group(high_[0]), m);
+			}
+			for (int g = es == 0u ? first_group : 1; g < groups_; ++g) {
 				m = _mm256_sub_epi8(m, _mm256_set1_epi8(16));       // negative, which finds a zero, if the group is above
 				low  = _mm256_xor_si256(low,  _mm256_shuffle_epi8(group(low_[g]), m));
 				high = _mm256_xor_si256(high, _mm256_shuffle_epi8(group(high_[g]), m));
@@ -149,12 +162,6 @@ namespace sw { namespace universal { namespace posit_batch {
 		double of_64 = 0.0, of_256 = 0.0, of_all = 0.0;
 	};
 
-	// whether the places column[k] are neighbors
-	inline bool are_neighbors(const std::ptrdiff_t* column, std::size_t K) noexcept {
-		for (std::size_t k = 1; k < K; ++k) if (column[k] != column[0] + std::ptrdiff_t(k)) return false;
-		return true;
-	}
-
 	/// The operand a: every row as 16-bit integers, with a zero behind an odd number of them, and its rests
 	template<unsigned es>
 	class integer_rows {
@@ -175,11 +182,7 @@ namespace sw { namespace universal { namespace posit_batch {
 			weight_.assign(listed ? rows : 0u, 0.0);
 			squares_ = square_sums{};
 			for (std::size_t i = 0, count = 1; i < rows; i += count) {
-				if (!neighbors) {
-					count = rows - i >= 8u && are_neighbors(a.row + i, 8u) ? 8u : 1u;
-					if (count == 8u) gather_eight(a.data + a.row[i], a.column, lines.data());
-					else for (std::size_t k = 0; k < K_; ++k) lines[k] = Line(a.data[a.row[i] + a.column[k]]);
-				}
+				if (!neighbors) count = collect_lines(a.data, a.row + i, rows - i, a.column, K_, lines.data(), stride_);
 				for (std::size_t r = i; r < i + count; ++r) {
 					if (neighbors) fill_row(a.data + a.row[r] + a.column[0], x_.data() + r * stride_);
 					else fill_row(lines.data() + (r - i) * stride_, x_.data() + r * stride_);
@@ -201,30 +204,6 @@ namespace sw { namespace universal { namespace posit_batch {
 		double weight(std::size_t i) const noexcept { return weight_[i]; }
 
 	private:
-		// eight rows side by side in memory, such as the patches of an image around neighboring pixels, as lines
-		template<typename T, typename Line>
-		POSIT_AVX2 void gather_eight(const T* data, const std::ptrdiff_t* column, Line* lines) const noexcept {
-			std::size_t k = 0;
-			for (; k + 8u <= K_; k += 8u) {
-				const void* from[8];
-				if constexpr (std::is_same_v<T, double>) {
-					alignas(32) float narrow[64];
-					for (std::size_t i = 0; i < 8u; ++i) {
-						const double* const x = data + column[k + i];
-						_mm_store_ps(narrow + 8 * i, _mm256_cvtpd_ps(_mm256_loadu_pd(x)));
-						_mm_store_ps(narrow + 8 * i + 4, _mm256_cvtpd_ps(_mm256_loadu_pd(x + 4)));
-						from[i] = narrow + 8 * i;
-					}
-					transpose_eight<32>(from, lines + k, std::ptrdiff_t(stride_));
-				}
-				else {
-					for (std::size_t i = 0; i < 8u; ++i) from[i] = data + column[k + i];
-					transpose_eight<8 * sizeof(T)>(from, lines + k, std::ptrdiff_t(stride_));
-				}
-			}
-			for (; k < K_; ++k) for (std::size_t r = 0; r < 8u; ++r) lines[r * stride_ + k] = Line(data[column[k] + std::ptrdiff_t(r)]);
-		}
-
 		// 32 terms as integers, and a bit for every one that may have a rest
 		template<typename bt>
 		POSIT_AVX2_INLINE unsigned integers(const posit<8, es, bt>* from, __m256i& x0, __m256i& x1) const noexcept { return integers(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(from)), x0, x1); }
@@ -761,7 +740,7 @@ namespace sw { namespace universal { namespace posit_batch {
 		const extent range_c = c != nullptr ? extent_of(c, columns) : extent{};
 		if (rows == 0u || !suit_integers<es>(range_a, range_b, K, range_c)) return 0;
 
-		const integer_table<es> table_a(range_a, step_of(range_a)), table_b(range_b, step_of(range_b));
+		const integer_table<es> table_a(range_a, step_of<es>(range_a)), table_b(range_b, step_of<es>(range_b));
 		const bool with_squares = !(Block::largest_product(range_a, range_b, table_a, table_b) * double(K) < 0x1p31);
 		integer_rows<es> x(rows, K, table_a, with_squares);
 		if (!x.fill(a, rows)) return 0;
@@ -794,7 +773,7 @@ namespace sw { namespace universal { namespace posit_batch {
 
 		integer_products(const operand<Posit>& b, const extent& range, std::size_t columns, std::size_t K, const Posit* c)
 			: b_(b), range_(range), columns_(columns), K_(K), c_(c), range_c_(c != nullptr ? extent_of(c, columns) : extent{}), suits_(suit_integers<es>(range, range, K, range_c_)),
-			  table_(suits_ ? range : extent{ 1.0, 1.0 }, suits_ ? step_of(range) : 0), packed_(suits_ ? (columns + Panel::width - 1u) / Panel::width * Panel::size(K) : 0u) {
+			  table_(suits_ ? range : extent{ 1.0, 1.0 }, suits_ ? step_of<es>(range) : 0), packed_(suits_ ? (columns + Panel::width - 1u) / Panel::width * Panel::size(K) : 0u) {
 			if (!suits_) return;
 			y_.reserve((columns + Panel::width - 1u) / Panel::width);
 			for (std::size_t j = 0; j < columns && suits_; j += Panel::width) {
@@ -809,7 +788,7 @@ namespace sw { namespace universal { namespace posit_batch {
 		template<typename T>
 		bool run(const operand<T>& a, const extent& range_a, std::size_t rows, const destination<Posit>& out, statistics* count) const {
 			if (!suits_ || !suit_integers<es>(range_a, range_, K_, range_c_)) return false;
-			const integer_table<es> table_a(range_a, step_of(range_a));
+			const integer_table<es> table_a(range_a, step_of<es>(range_a));
 			integer_rows<es> x(rows, K_, table_a, true);
 			if (!x.fill(a, rows)) return false;
 			integer_block<es, bt, T>(a, range_a, table_a, x, rows, range_, table_, K_, range_c_, count).multiply(b_, y_.data(), columns_, c_, out);
