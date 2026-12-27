@@ -1,9 +1,9 @@
 #!/bin/bash
 # sanitize.sh [name ...]: the checks built with g++'s address and undefined behaviour sanitizers, which stop at the first
 # report. They are 5 to 20 times slower, so there are fewer samples than in all.sh: what counts is that every path runs.
-# FORK=<working copy> checks another one than this, JOBS=<number> run at a time (3).
+# CANDIDATE=<folder> checks another copy of the library than this one, JOBS=<number> run at a time (3).
 here=$(cd "$(dirname "$0")" && pwd)
-fork=${FORK:-$(cd "$here/../.." && pwd)}; build=$here/build/sanitize; jobs=${JOBS:-3}
+fork=$(readlink -f "${CANDIDATE:-$here/../..}"); build=$here/build/sanitize; jobs=${JOBS:-3}
 mkdir -p "$build"
 flags="-std=c++20 -O1 -g1 -march=native -w -fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=undefined,float-cast-overflow -I$fork/include/sw -I$fork -I$here -pthread"
 posit=$fork/static/tapered/posit

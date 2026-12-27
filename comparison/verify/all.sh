@@ -3,6 +3,8 @@
 # integers against doubles, the unpacked type, conversions, arrays, formulas, matrix products.
 #   plain    g++ without -march=native: products and sums cannot be fused then, and vector code is chosen at run time
 # Without a name: all three. About 6 minutes to build each and 4 to run, on 20 threads. The long checks are in exhaustive.sh.
+# CANDIDATE=<folder> checks another copy of the library than this one.
+candidate=$(readlink -f "${CANDIDATE:-$(dirname "$0")/../..}")
 cd "$(dirname "$0")" || exit 2
 status=0
 for kind in "${@:-g++ clang++ plain}"; do for name in $kind; do
@@ -10,7 +12,7 @@ for kind in "${@:-g++ clang++ plain}"; do for name in $kind; do
 	[ "$name" = plain ] && { compiler=g++; native=OFF; }
 	build=build/$name
 	mkdir -p "$build/results"
-	cmake -G Ninja -S . -B "$build" -DCMAKE_CXX_COMPILER="$compiler" -DNATIVE=$native > /dev/null || exit 1
+	cmake -G Ninja -S . -B "$build" -DCMAKE_CXX_COMPILER="$compiler" -DNATIVE=$native -DCANDIDATE="$candidate" > /dev/null || exit 1
 	nice cmake --build "$build" -j "${JOBS:-6}" > "$build/build.log" 2>&1 || { echo "$name: does not build"; grep -E "error|FAILED" "$build/build.log" | head -n 10; status=1; continue; }
 	warnings=$(grep -c "warning:" "$build/build.log")
 	echo "== $name, $warnings warnings"
