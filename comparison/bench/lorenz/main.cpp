@@ -78,6 +78,9 @@ void run(const std::vector<lorenz::State<double>>& ref) {
 	      .n("mean_z", sum_z / g_steps).hex("digest", d.h).print();
 }
 
+template<unsigned nbits, unsigned es, class Reference>
+void run_posit(const Reference& ref) { if constexpr (has_format<nbits, es>) run<pt<nbits, es>>(ref); }
+
 int main(int argc, char** argv) {
 	pin_to(int(arg(argc, argv, "cpu", 4)));
 	g_steps = int(arg(argc, argv, "steps", g_steps));
@@ -89,17 +92,17 @@ int main(int argc, char** argv) {
 #if defined(__FLT16_MANT_DIG__)
 	run<_Float16>(ref);
 #endif
-	run<pt<8, 0>>(ref);  run<pt<8, 1>>(ref);  run<pt<8, 2>>(ref);
-	run<pt<16, 1>>(ref); run<pt<16, 2>>(ref);
-	run<pt<32, 2>>(ref);
+	run_posit<8, 0>(ref);  run_posit<8, 1>(ref);  run_posit<8, 2>(ref);
+	run_posit<16, 1>(ref); run_posit<16, 2>(ref);
+	run_posit<32, 2>(ref);
 #if defined(HAS_UNPACKED)
 	run<upt<8, 0>>(ref);  run<upt<8, 1>>(ref);  run<upt<8, 2>>(ref);
 	run<upt<16, 1>>(ref); run<upt<16, 2>>(ref);
 	run<upt<32, 2>>(ref);
 #endif
 	if (arg(argc, argv, "all", 0) != 0) {   // the es sweep
-		run<pt<16, 0>>(ref); run<pt<16, 3>>(ref);
-		run<pt<32, 0>>(ref); run<pt<32, 1>>(ref); run<pt<32, 3>>(ref);
+		run_posit<16, 0>(ref); run_posit<16, 3>(ref);
+		run_posit<32, 0>(ref); run_posit<32, 1>(ref); run_posit<32, 3>(ref);
 #if defined(HAS_UNPACKED)
 		run<upt<16, 0>>(ref); run<upt<16, 3>>(ref);
 		run<upt<32, 0>>(ref); run<upt<32, 1>>(ref); run<upt<32, 3>>(ref);

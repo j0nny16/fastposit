@@ -70,6 +70,13 @@ cmake -G Ninja -S comparison/bench -B comparison/bench/build && cmake --build co
 comparison/bench/run.sh first && python3 comparison/bench/compare.py comparison/bench/results/first
 ```
 
+The same programs also run with other libraries, whose names go behind the label: `old_fast` (the version of 2020 with its hand-written
+posits; its posit<8,1> computes like posit<8,0>), `softposit` and `softposit_lto` ([SoftPosit](https://gitlab.com/cerlane/SoftPosit) as its Makefile builds
+it, and with all that the compiler can do), and `rust` (the crate `fast-posit`, which has nothing to do with this repository). `originals.sh` fetches SoftPosit;
+the program in Rust is built with `RUSTFLAGS="-C target-cpu=native" cargo build --release --manifest-path comparison/bench/rust/Cargo.toml`. Compare cycles, not
+times, if the clock of the processor varies. `comparison/bench/build/approximate_fork` measures the functions of `batch/approximate.hpp`: how much faster they
+are, and how far from the exact result.
+
 ## License
 
 MIT, as Universal. See [LICENSE](LICENSE).

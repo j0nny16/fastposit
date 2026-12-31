@@ -61,13 +61,16 @@ void run(const char* dist) {
 	measure<P>("sub", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = a[i] - b[i]; }, out, N);
 	measure<P>("mul", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = a[i] * b[i]; }, out, N);
 	measure<P>("div", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = a[i] / b[i]; }, out, N);
+#if !defined(POSIT_FAST_SPECIALIZATION)   // does not compile there
 	measure<P>("fma", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = fused_madd(a[i], b[i], c[i]); }, out, N);
+#endif
 	measure<P>("sqrt", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = sqrt(a[i].isneg() ? -a[i] : a[i]); }, out, N);
 	measure<P>("less", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = (a[i] < b[i]) ? a[i] : b[i]; }, out, N);
 	measure<P>("from_double", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = P(d[i]); }, out, N);
 	measure<P>("from_float", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = P(f[i]); }, out, N);
 	measure<P>("to_double", dist, [&] { for (std::size_t i = 0; i < N; ++i) dout[i] = double(a[i]); }, dout, N);
 	measure<P>("to_float", dist, [&] { for (std::size_t i = 0; i < N; ++i) fout[i] = float(a[i]); }, fout, N);
+#if !defined(POSIT_LIB_SOFTPOSIT)   // it has none of these
 	const P power(1.5);
 	auto positive = [](const P& x) { return x.isneg() ? -x : x; };
 	measure<P>("reciprocal", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = P(1) / a[i]; }, out, N);
@@ -76,6 +79,7 @@ void run(const char* dist) {
 	measure<P>("sin", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = sin(a[i]); }, out, N);
 	measure<P>("tanh", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = tanh(a[i]); }, out, N);
 	measure<P>("pow", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = pow(positive(a[i]), power); }, out, N);
+#endif
 	// a dependent chain: the latency an iterative algorithm sees
 	{
 		std::vector<P> one(1);
@@ -85,17 +89,22 @@ void run(const char* dist) {
 			for (std::size_t i = 0; i < N; ++i) x = x * half + b[i];
 			one[0] = x;
 		}, one, 2.0 * N);
+#if !defined(POSIT_FAST_SPECIALIZATION)
 		measure<P>("quire_dot", dist, [&] { one[0] = quire_dot(a.data(), b.data(), N); }, one, N);
+#endif
 	}
 }
+
+template<unsigned nbits, unsigned es>
+void run_posit(const char* dist) { if constexpr (has_format<nbits, es>) run<pt<nbits, es>, nbits>(dist); }
 
 int main(int argc, char** argv) {
 	pin_to(int(arg(argc, argv, "cpu", 4)));
 	g_budget = arg(argc, argv, "budget", g_budget);
 	g_op = arg_text(argc, argv, "op"); g_type = arg_text(argc, argv, "type"); g_dist = arg_text(argc, argv, "dist");
 	for (const char* dist : {"near1", "wide"}) {
-		run<pt<8, 0>, 8>(dist);   run<pt<8, 1>, 8>(dist);   run<pt<8, 2>, 8>(dist);
-		run<pt<16, 1>, 16>(dist); run<pt<16, 2>, 16>(dist); run<pt<32, 2>, 32>(dist);
+		run_posit<8, 0>(dist);   run_posit<8, 1>(dist);   run_posit<8, 2>(dist);
+		run_posit<16, 1>(dist); run_posit<16, 2>(dist); run_posit<32, 2>(dist);
 	}
 	return 0;
 }
