@@ -263,19 +263,22 @@ public:
 		// an overflowed sum is past every finite term: it stays overflowed (#2094)
 		if (_is_overflow) return *this;
 
-		const int top = leading_scale(rhs);
+		constexpr unsigned bits = blocktriple<fbits, op, bt>::bfbits;
+		const int at = accu_base_offset(rhs);
+		// nearly always every bit of the operand has a place, and the leading one need not be found
+		if (at < 0 || at + static_cast<int>(bits) > static_cast<int>(qbits)) [[unlikely]] {
+			const int top = leading_scale(rhs);
 #if QUIRE_THROW_ARITHMETIC_EXCEPTION
-		if (top > highest_scale) throw operand_too_large_for_quire{};
-		if (top < lowest_scale)  throw operand_too_small_for_quire{};
+			if (top > highest_scale) throw operand_too_large_for_quire{};
+			if (top < lowest_scale)  throw operand_too_small_for_quire{};
 #else
-		// Default build: an operand outside the accumulator cannot be represented; it is
-		// skipped and the running sum is left intact (no diagnostic: the core has no I/O).
-		if (top > highest_scale || top < lowest_scale) {
-			return *this;
-		}
+			// Default build: an operand outside the accumulator cannot be represented; it is
+			// skipped and the running sum is left intact (no diagnostic: the core has no I/O).
+			if (top > highest_scale || top < lowest_scale) return *this;
 #endif
-		if constexpr (blocktriple<fbits, op, bt>::bfbits <= 64u) {
-			accumulate(rhs.significand_ull(), accu_base_offset(rhs), rhs.sign());
+		}
+		if constexpr (bits <= 64u) {
+			accumulate<bits>(rhs.significand_ull(), at, rhs.sign());
 			return *this;
 		}
 		if (_sign == rhs.sign()) {
@@ -837,14 +840,33 @@ private:
 	/// Add (-1)^negative * m * 2^(position - radix_point) to the finite sum: the path of every operand
 	/// whose significand fits a word. The leading bit of m lies inside the accumulator; bits that would
 	/// fall below its bit 0 are dropped, as scatter_to_accumulator drops them.
+	/// m has at most mbits bits
+	template<unsigned mbits = 64u>
 	void accumulate(std::uint64_t m, int position, bool negative) {
+		if constexpr (qbits <= 64u && accumulator_type::nrBlocks <= 2u) {
+			if (position >= 0) [[likely]] {        // the whole sum in one word
+				std::uint64_t sum = static_cast<std::uint64_t>(_accu.block(0));
+				if constexpr (accumulator_type::nrBlocks == 2u) sum |= static_cast<std::uint64_t>(_accu.block(1)) << bitsInLimb;
+				const std::uint64_t term = m << position;
+				const bool subtract = (_sign != negative), larger = subtract && term > sum;
+				const std::uint64_t flip = std::uint64_t(0) - std::uint64_t(subtract);
+				std::uint64_t next = sum + (term ^ flip) + std::uint64_t(subtract);
+				const std::uint64_t back = std::uint64_t(0) - std::uint64_t(larger);
+				next = (next ^ back) + std::uint64_t(larger);
+				if (!subtract && (next < sum || (next >> (qbits - 1u) >> 1u) != 0u)) [[unlikely]] { record_overflow(); return; }
+				_sign = (next != 0u) && (_sign != larger);
+				_accu.setblock(0, static_cast<LimbType>(next));
+				if constexpr (accumulator_type::nrBlocks == 2u) _accu.setblock(1, static_cast<LimbType>(next >> bitsInLimb));
+				return;
+			}
+		}
 		if (position < 0) {
 			m = (position > -64) ? m >> -position : 0;
 			position = 0;
 		}
 		const unsigned at = static_cast<unsigned>(position);
 		const bool subtract = (_sign != negative);
-		if (_accu.add_word(m, at, subtract)) [[unlikely]] {
+		if (_accu.template add_word<mbits>(m, at, subtract)) [[unlikely]] {
 			if (!subtract) { record_overflow(); return; }
 			// |m| was the larger magnitude: the difference wrapped, so take its two's complement
 			bool carry = true;

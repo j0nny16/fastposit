@@ -403,7 +403,17 @@ namespace sw { namespace universal { namespace posit_native {
 		else return code(posit_word::sqrt<nbits, es>(a));
 	}
 	template<unsigned nbits, unsigned es>
+	struct root_table {
+		std::uint8_t result[std::size_t(1) << nbits];
+		constexpr root_table() noexcept : result{} {
+			for (word c = 0; c <= posit_word::mask<nbits>; ++c) result[c] = std::uint8_t(posit_word::sqrt<nbits, es>(c));
+		}
+	};
+	template<unsigned nbits, unsigned es> inline constexpr root_table<nbits, es> roots{};
+
+	template<unsigned nbits, unsigned es>
 	POSIT_NATIVE_INLINE code sqrt(code a) noexcept {
+		if constexpr (tabulated<nbits>) return roots<nbits, es>.result[a];
 		const double s = root(read<nbits, es>(a));
 		const double addend = addend_of(rounding<nbits, es>.addend, s);
 		const double t = s + addend;

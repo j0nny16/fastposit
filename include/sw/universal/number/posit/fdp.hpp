@@ -33,6 +33,24 @@ quire_mul(const posit<nbits, es, bt>& lhs, const posit<nbits, es, bt>& rhs) {
 		using namespace posit_word;
 		blocktriple<fbits, BlockTripleOperator::MUL, bt> product;
 		const word x = lhs.encoding(), y = rhs.encoding();
+		if constexpr (nbits <= 8u) {
+			const auto a = factors<nbits, es>.of[x], b = factors<nbits, es>.of[y];
+			const word m = word(a.m) * b.m;
+			if (m != 0u) [[likely]] {
+				product.set(a.negative != b.negative, a.scale + b.scale, m);
+				return product;
+			}
+		}
+		else if constexpr (nbits <= 16u && posit_native::supported<nbits, es>) {   // through doubles; no gain with more bits
+			const word u = std::bit_cast<word>(posit_native::read<nbits, es>(posit_native::code(x)));
+			const word v = std::bit_cast<word>(posit_native::read<nbits, es>(posit_native::code(y)));
+			const word eu = (u >> 52) & 0x7FFu, ev = (v >> 52) & 0x7FFu;
+			if (eu - 1u < 0x7FEu && ev - 1u < 0x7FEu) [[likely]] {
+				constexpr word hidden = word(1) << fbits;
+				product.set(((u ^ v) >> 63) != 0u, static_cast<int>(eu + ev) - 2046, (((u >> (52u - fbits)) & (hidden - 1u)) | hidden) * (((v >> (52u - fbits)) & (hidden - 1u)) | hidden));
+				return product;
+			}
+		}
 		if (special<nbits>(x) || special<nbits>(y)) [[unlikely]] {
 			if (x != 0u && y != 0u) product.setnan();   // a zero operand makes the product zero, as below
 			return product;
