@@ -181,8 +181,12 @@ static void dots(const std::string& config, u64 count) {
 			const std::size_t n = 1 + std::size_t(g.rng() % (k % 8 == 0 ? 300 : 12));
 			for (std::size_t i = 0; i < n; ++i) {
 				t.a[i] = g.one(); t.b[i] = g.one();
+				if (k % 8 == 3) {   // the largest posits, mostly of one sign: the sum overflows a small quire
+					t.a[i] = (g.mask >> 1) - g.rng() % 2; t.b[i] = (g.mask >> 1) - g.rng() % 2;
+					if (g.rng() % 8 == 0) t.a[i] = -t.a[i] & g.mask;
+				}
 				// cancel what went before: the sum passes through zero and tiny values
-				if (i > 0 && g.rng() % 3 == 0) { const std::size_t j = std::size_t(g.rng() % i); t.a[i] = -t.a[j] & g.mask; t.b[i] = t.b[j]; if (g.rng() & 1) t.b[i] = g.related(t.b[j]) ; }
+				if (i > 0 && k % 8 != 3 && g.rng() % 3 == 0) { const std::size_t j = std::size_t(g.rng() % i); t.a[i] = -t.a[j] & g.mask; t.b[i] = t.b[j]; if (g.rng() & 1) t.b[i] = g.related(t.b[j]) ; }
 				if (k % 16 != 0) { const u64 nar = 1ull << (nbits - 1); if (t.a[i] == nar) t.a[i] = 1; if (t.b[i] == nar) t.b[i] = 1; }
 			}
 			const u64 x = ref(t.a, t.b, n), y = fk(t.a, t.b, n);

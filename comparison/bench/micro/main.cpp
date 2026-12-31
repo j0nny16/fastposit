@@ -35,9 +35,13 @@ void run(const char* dist) {
 	if ((!g_type.empty() && g_type != type_name_of<P>()) || (!g_dist.empty() && g_dist != dist)) return;
 	std::mt19937_64 rng(12345 + nbits);
 	std::uniform_real_distribution<double> ex(-3.0, 3.0);
-	std::vector<P> a(N), b(N), c(N), out(N);
-	std::vector<double> d(N), dout(N);
-	std::vector<float> f(N), fout(N);
+	std::vector<P> as(N), bs(N), cs(N), positives(N), outs(N);
+	std::vector<double> ds(N), douts(N);
+	std::vector<float> fs(N), fouts(N);
+	// pointers of their own: a posit of bytes may overlap anything, and compilers would fetch the vectors' again after every store
+	P* const a = as.data(); P* const b = bs.data(); P* const c = cs.data(); P* const positive = positives.data(); P* const out = outs.data();
+	double* const d = ds.data(); double* const dout = douts.data();
+	float* const f = fs.data(); float* const fout = fouts.data();
 	const bool wide = dist[0] == 'w';
 	auto draw = [&]() -> P {
 		if (wide) {   // a random encoding, through its double value: exact for nbits <= 32
@@ -57,28 +61,32 @@ void run(const char* dist) {
 	};
 	for (std::size_t i = 0; i < N; ++i) { a[i] = draw(); b[i] = draw(); c[i] = draw(); d[i] = std::exp2(ex(rng)) * ((rng() & 1u) ? -1 : 1); f[i] = float(d[i]); }
 
-	measure<P>("add", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = a[i] + b[i]; }, out, N);
-	measure<P>("sub", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = a[i] - b[i]; }, out, N);
-	measure<P>("mul", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = a[i] * b[i]; }, out, N);
-	measure<P>("div", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = a[i] / b[i]; }, out, N);
+	for (std::size_t i = 0; i < N; ++i) positive[i] = a[i].isneg() ? -a[i] : a[i];
+
+	measure<P>("add", dist, [=] { for (std::size_t i = 0; i < N; ++i) out[i] = a[i] + b[i]; }, outs, N);
+	measure<P>("sub", dist, [=] { for (std::size_t i = 0; i < N; ++i) out[i] = a[i] - b[i]; }, outs, N);
+	measure<P>("mul", dist, [=] { for (std::size_t i = 0; i < N; ++i) out[i] = a[i] * b[i]; }, outs, N);
+	measure<P>("div", dist, [=] { for (std::size_t i = 0; i < N; ++i) out[i] = a[i] / b[i]; }, outs, N);
 #if !defined(POSIT_FAST_SPECIALIZATION)   // does not compile there
-	measure<P>("fma", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = fused_madd(a[i], b[i], c[i]); }, out, N);
+	measure<P>("fma", dist, [=] { for (std::size_t i = 0; i < N; ++i) out[i] = fused_madd(a[i], b[i], c[i]); }, outs, N);
 #endif
-	measure<P>("sqrt", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = sqrt(a[i].isneg() ? -a[i] : a[i]); }, out, N);
-	measure<P>("less", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = (a[i] < b[i]) ? a[i] : b[i]; }, out, N);
-	measure<P>("from_double", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = P(d[i]); }, out, N);
-	measure<P>("from_float", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = P(f[i]); }, out, N);
-	measure<P>("to_double", dist, [&] { for (std::size_t i = 0; i < N; ++i) dout[i] = double(a[i]); }, dout, N);
-	measure<P>("to_float", dist, [&] { for (std::size_t i = 0; i < N; ++i) fout[i] = float(a[i]); }, fout, N);
+	measure<P>("sqrt", dist, [=] { for (std::size_t i = 0; i < N; ++i) out[i] = sqrt(positive[i]); }, outs, N);
+	{
+		std::vector<double> smaller(1);   // only counted: storing a posit would cost more than the comparison
+		measure<P>("less", dist, [&] { std::size_t n = 0; for (std::size_t i = 0; i < N; ++i) n += (a[i] < b[i]) ? 1u : 0u; smaller[0] = double(n); }, smaller, N);
+	}
+	measure<P>("from_double", dist, [=] { for (std::size_t i = 0; i < N; ++i) out[i] = P(d[i]); }, outs, N);
+	measure<P>("from_float", dist, [=] { for (std::size_t i = 0; i < N; ++i) out[i] = P(f[i]); }, outs, N);
+	measure<P>("to_double", dist, [=] { for (std::size_t i = 0; i < N; ++i) dout[i] = double(a[i]); }, douts, N);
+	measure<P>("to_float", dist, [=] { for (std::size_t i = 0; i < N; ++i) fout[i] = float(a[i]); }, fouts, N);
 #if !defined(POSIT_LIB_SOFTPOSIT)   // it has none of these
 	const P power(1.5);
-	auto positive = [](const P& x) { return x.isneg() ? -x : x; };
-	measure<P>("reciprocal", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = P(1) / a[i]; }, out, N);
-	measure<P>("exp", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = exp(a[i]); }, out, N);
-	measure<P>("log", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = log(positive(a[i])); }, out, N);
-	measure<P>("sin", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = sin(a[i]); }, out, N);
-	measure<P>("tanh", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = tanh(a[i]); }, out, N);
-	measure<P>("pow", dist, [&] { for (std::size_t i = 0; i < N; ++i) out[i] = pow(positive(a[i]), power); }, out, N);
+	measure<P>("reciprocal", dist, [=] { for (std::size_t i = 0; i < N; ++i) out[i] = P(1) / a[i]; }, outs, N);
+	measure<P>("exp", dist, [=] { for (std::size_t i = 0; i < N; ++i) out[i] = exp(a[i]); }, outs, N);
+	measure<P>("log", dist, [=] { for (std::size_t i = 0; i < N; ++i) out[i] = log(positive[i]); }, outs, N);
+	measure<P>("sin", dist, [=] { for (std::size_t i = 0; i < N; ++i) out[i] = sin(a[i]); }, outs, N);
+	measure<P>("tanh", dist, [=] { for (std::size_t i = 0; i < N; ++i) out[i] = tanh(a[i]); }, outs, N);
+	measure<P>("pow", dist, [=] { for (std::size_t i = 0; i < N; ++i) out[i] = pow(positive[i], power); }, outs, N);
 #endif
 	// a dependent chain: the latency an iterative algorithm sees
 	{
@@ -89,8 +97,17 @@ void run(const char* dist) {
 			for (std::size_t i = 0; i < N; ++i) x = x * half + b[i];
 			one[0] = x;
 		}, one, 2.0 * N);
+#if defined(HAS_UNPACKED)
+		using U = sw::universal::unpacked<P>;
+		measure<U>("chain_muladd", dist, [&] {
+			U x(a[0]);
+			const U half(P(0.5));
+			for (std::size_t i = 0; i < N; ++i) x = x * half + U(b[i]);
+			one[0] = x.pack();
+		}, one, 2.0 * N);
+#endif
 #if !defined(POSIT_FAST_SPECIALIZATION)
-		measure<P>("quire_dot", dist, [&] { one[0] = quire_dot(a.data(), b.data(), N); }, one, N);
+		measure<P>("quire_dot", dist, [&] { one[0] = quire_dot(a, b, N); }, one, N);
 #endif
 	}
 }

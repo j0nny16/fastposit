@@ -18,10 +18,11 @@
 // need no sign logic, and rounding acts on the two's complement bit string, which gives the same
 // neighbor, and on a tie the same even encoding, as rounding the magnitude.
 //
-// Every function is constexpr, except sqrt.
+// Every function is constexpr.
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <type_traits>
 #include <type_traits>
 
 // POSIT_WORD_ARITHMETIC: 0 keeps every configuration on the limb code
@@ -237,9 +238,17 @@ namespace sw { namespace universal { namespace posit_word {
 		return sum_of<nbits, es>(product(decode<nbits, es>(a), decode<nbits, es>(b)), product(decode<nbits, es>(c), decode<nbits, es>(d)));
 	}
 
-	// the square root; NaR for a negative a. The one function here that is not constexpr
+	// a square root to start from: exact when a compiler asks, else the nearest double without its fraction
+	constexpr word root_estimate(word n) noexcept {
+		if (!std::is_constant_evaluated()) return word(std::sqrt(double(sword(n))));
+		word r = 0;
+		for (word bit = word(1) << 31; bit != 0u; bit >>= 1) if ((r | bit) * (r | bit) <= n) r |= bit;
+		return r;
+	}
+
+	// the square root; NaR for a negative a
 	template<unsigned nbits, unsigned es>
-	inline word sqrt(word a) noexcept {
+	constexpr word sqrt(word a) noexcept {
 		if (special<nbits>(a)) [[unlikely]] return a & mask<nbits>;
 		const number x = decode<nbits, es>(a);
 		if (x.m < 0) return nar<nbits>;
@@ -248,7 +257,7 @@ namespace sw { namespace universal { namespace posit_word {
 		const sword odd = x.scale & 1;
 		const word n = word(x.m) >> odd;
 		const sword e = (x.scale + odd - 62) / 2;
-		word r = word(std::sqrt(double(sword(n))));   // the floor of the root, or one more or less
+		word r = root_estimate(n);   // the floor of the root, or one more or less
 		if (r * r > n) --r;
 		else if ((r + 1u) * (r + 1u) <= n) ++r;
 		const number s = normalize(e + 61, sword((r << 1) | word(r * r != n)));
@@ -258,6 +267,23 @@ namespace sw { namespace universal { namespace posit_word {
 	// the scale of the magnitude, floor(log2(|a|)), of an encoding that is neither zero nor NaR
 	template<unsigned nbits, unsigned es>
 	constexpr sword scale(word a) noexcept { return decode_magnitude<nbits, es>(a).scale; }
+
+	// the magnitudes of all short posits, m * 2^(scale - fraction bits); m is zero for zero and NaR
+	template<unsigned nbits, unsigned es>
+	struct factor_table {
+		struct factor { std::int16_t scale; std::uint8_t m, negative; };
+		static constexpr unsigned fraction = (nbits > es + 3u) ? nbits - 3u - es : 0u;
+		static_assert(fraction < 8u && max_scale<nbits, es> < 32768);
+		factor of[std::size_t(1) << nbits];
+		constexpr factor_table() noexcept : of{} {
+			for (word c = 1; c <= mask<nbits>; ++c) {
+				if (c == nar<nbits>) continue;
+				const magnitude x = decode_magnitude<nbits, es>(c);
+				of[c] = { std::int16_t(x.scale), std::uint8_t(x.m >> (62u - fraction)), std::uint8_t(x.negative) };
+			}
+		}
+	};
+	template<unsigned nbits, unsigned es> inline constexpr factor_table<nbits, es> factors{};
 
 	// a posit of one configuration, rounded to another
 	template<unsigned nbits, unsigned es, unsigned from_nbits, unsigned from_es>

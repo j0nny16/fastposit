@@ -151,7 +151,13 @@ struct Ops {
 			case 4: q += x; other -= y; break;
 			case 5: other += sw::universal::quire_mul(y, x); q += other; break;
 			case 6: q -= other; break;
-			default: { sw::universal::blocktriple<23, sw::universal::BlockTripleOperator::REP, u32> v{float(y)}; if (!y.isnar()) q -= v; break; }
+			default: {   // floats also reach past either end of a small quire
+				const float far = (i % 3u == 0u) ? 1.0f : (i % 3u == 1u) ? 0x1p100f : 0x1p-100f, f = float(y) * far;
+				if (y.isnar() || !(f - f == 0.0f)) break;
+				sw::universal::blocktriple<23, sw::universal::BlockTripleOperator::REP, u32> v{f};
+				q -= v;
+				break;
+			}
 			}
 			mix(u64(q.sign()) | u64(q.isnar()) << 1 | u64(q.iszero()) << 2 | u64(q.isoverflow()) << 3 | u64(q.isnan()) << 4);
 			mix(u64(q.scale()));

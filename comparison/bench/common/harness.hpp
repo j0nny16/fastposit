@@ -97,9 +97,20 @@ inline const Counters& thread_counters() {
 
 struct Timing { double min_ns, median_ns, cycles, instructions, branch_misses; };
 
+// a processor that was idle starts slowly: work until its clock has settled, once per program
+inline void warm_up() {
+	static const bool done = [] {
+		volatile std::uint64_t x = 0;
+		for (const auto t0 = clock::now(); seconds_since(t0) < 0.7;) for (int i = 0; i < 1000; ++i) x = x + 1u;
+		return true;
+	}();
+	(void)done;
+}
+
 // run fn() reps times and report the time, and what the counters saw, per unit of work
 template<class F>
 Timing time_it(F&& fn, int reps, double units) {
+	warm_up();
 	const Counters& counters = thread_counters();
 	std::vector<double> t;
 	t.reserve(static_cast<std::size_t>(reps));

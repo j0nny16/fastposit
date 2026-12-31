@@ -652,9 +652,10 @@ public:
 	/// result is past the nbits, by a carry or a borrow, and has wrapped. Every set bit of value must land
 	/// below nbits. Only the blocks that value covers are touched, and those a carry or a borrow runs
 	/// through; the sign does not decide a branch, as it follows no pattern in a sum of products.
+	template<unsigned value_bits = 64u>   // that value may have
 	constexpr bool add_word(std::uint64_t value, unsigned position, bool subtract) noexcept {
 		static_assert(NumberType == BinaryNumberType::Unsigned, "add_word works on a magnitude");
-		constexpr unsigned window = 1u + (63u + bitsInBlock - 1u) / bitsInBlock;   // the blocks 64 bits can touch
+		constexpr unsigned window = 1u + (value_bits - 1u + bitsInBlock - 1u) / bitsInBlock;   // the blocks they can touch
 		const unsigned offset = position % bitsInBlock;
 		const bt complement = subtract ? ALL_ONES : bt(0);     // a - b = a + ~b + 1
 		const bt settled    = bt(subtract ? 1 : 0);            // the carry that leaves the blocks above alone

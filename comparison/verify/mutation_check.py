@@ -2,11 +2,12 @@
 """Do the checks notice a wrong library? Each entry below plants one bug in a copy of the headers, builds the
 program that should notice it, and expects that program to fail.
 
-usage: mutation_check.py [word|native|unpacked|vectors|functions ...] [first=0] [last=...] [only=3,17] [jobs=4] [copy=<working copy>]
+usage: mutation_check.py [word|native|unpacked|vectors|functions|quire ...] [first=0] [last=...] [only=3,17] [jobs=4] [copy=<working copy>]
    word       the integer arithmetic in posit_word.hpp, through verify compiled with POSIT_NATIVE_ARITHMETIC=0
    native     the arithmetic with doubles in posit_native.hpp
    unpacked   the unpacked type in unpacked.hpp
    vectors    the array code below batch/
+   quire      sums and products in the quire, and the table of roots
    functions  the mathematical functions below math/
 Without a name all of them run. Those that go through verify need the finished build of all.sh g++.
 """
@@ -299,7 +300,20 @@ NATIVE_BUGS += [
     (IMPL, [P32, P16], "x > (std::is_signed_v<Integer> ? -limit : -1.0)", "x > -limit"),                 # negative numbers as unsigned ones
     (POSIT + "math/minmax.hpp", M16, "std::int32_t((p.code() - 1u) <<", "std::int32_t(p.code() <<"),     # the larger one of NaR and a number
 ]
-BUGS = {"word": WORD_BUGS, "native": NATIVE_BUGS, "unpacked": UNPACKED_BUGS, "vectors": VECTOR_BUGS, "functions": FUNCTION_BUGS}
+QUIRE, BLOCKS = "universal/number/quire/quire_impl.hpp", "universal/internal/blockbinary/blockbinary.hpp"
+QUIRE_BUGS = [
+    (QUIRE, [P8, P16], "if (at < 0 || at + static_cast<int>(bits) > static_cast<int>(qbits))", "if (at < 0)"),   # an operand past the quire
+    (QUIRE, P8, "_sign = (next != 0u) && (_sign != larger);", "_sign = (_sign != larger);"),             # a negative zero
+    (QUIRE, P8, "(next < sum || (next >> (qbits - 1u) >> 1u) != 0u)", "(next < sum)"),                   # an overflow below 64 bits
+    (QUIRE, P8, "next = (next ^ back) + std::uint64_t(larger);", "next = next ^ back;"),                 # the complement without its one
+    (BLOCKS, P16, "(value_bits - 1u + bitsInBlock - 1u) / bitsInBlock", "(value_bits - 1u) / bitsInBlock"),   # a block too few
+    (WORD, P8, "std::uint8_t(x.negative) };", "std::uint8_t(0) };"),
+    (POSIT + "fdp.hpp", P8, "if (m != 0u) [[likely]] {", "if (true) {"),                                 # NaR as zero
+    (POSIT + "fdp.hpp", P16, "eu - 1u < 0x7FEu && ev - 1u < 0x7FEu", "eu - 1u < 0x7FEu"),                # zero, NaR and the largest posits
+    (POSIT + "fdp.hpp", P16, "static_cast<int>(eu + ev) - 2046", "static_cast<int>(eu + ev) - 2045"),
+    (NATIVE, P8, "std::uint8_t(posit_word::sqrt<nbits, es>(c))", "std::uint8_t(posit_word::sqrt<nbits, es>(c & (nar<nbits> - 1u)))"),   # roots of negative numbers
+]
+BUGS = {"word": WORD_BUGS, "quire": QUIRE_BUGS, "native": NATIVE_BUGS, "unpacked": UNPACKED_BUGS, "vectors": VECTOR_BUGS, "functions": FUNCTION_BUGS}
 
 
 def build(command):

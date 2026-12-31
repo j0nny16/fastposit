@@ -131,6 +131,8 @@ fn robertson<R: Number>(reps: usize) {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    let (start, mut x) = (Instant::now(), 0u64);   // until the clock of the processor has settled
+    while start.elapsed().as_secs_f64() < 0.7 { x = black_box(x + 1); }
     let reps = args.get(2).and_then(|r| r.parse().ok()).unwrap_or(5);
     macro_rules! all { ($f:ident) => { {
         $f::<f64>(reps);

@@ -15,6 +15,7 @@
 #include <vector>
 #include <universal/number/posit/batch.hpp>
 #include <universal/number/posit/batch/approximate.hpp>
+#include "../common/harness.hpp"
 using namespace sw::universal;
 using clk = std::chrono::steady_clock;
 
@@ -40,10 +41,12 @@ static void run(const char* type, const std::string& only, FILE* json) {
 		std::vector<Real> da(a.size());
 		posit_batch::statistics count;
 		const double macs = double(s.rows) * double(s.columns) * double(s.K);
-		double best = 1e30, decode = 0, pack = 0;
+		double best = 1e30, cycles = 1e30, decode = 0, pack = 0;
+		harness::warm_up();
 		const int repeats = macs > 1e8 ? 3 : 15;
 		for (int r = 0; r < repeats; ++r) {
 			count = {};
+			const double c0 = harness::thread_counters().read().cycles;
 			const auto t0 = clk::now();
 			const posit_batch::extent range_a = posit_batch::extent_of(a.data(), a.size()), range_b = posit_batch::extent_of(b.data(), b.size());
 			posit_batch::decode(a.data(), a.size(), da.data());
@@ -56,13 +59,14 @@ static void run(const char* type, const std::string& only, FILE* json) {
 				p.run({ da.data(), ar.data(), k.data() }, range_a, 0, s.rows, { out.data(), cr.data(), 1 }, &count);
 			}
 			const auto t3 = clk::now();
+			cycles = std::min(cycles, harness::thread_counters().read().cycles - c0);
 			const double t = std::chrono::duration<double>(t3 - t0).count();
 			if (t < best) { best = t; decode = std::chrono::duration<double>(t1 - t0).count(); pack = std::chrono::duration<double>(t2 - t1).count(); }
 		}
 		const double open = double(count.compensated) / double(count.entries);
 		std::printf("%-8s %-6s %-8s %-16s %8.3f ms %7.2f GMAC/s %8.4f ns/MAC  decode %4.1f %%  pack %4.1f %%  past stage 1 %8.5f %%\n", type, sizeof(Real) == 4 ? "float" : "double",
 			stream ? "blocks" : "packed", s.name, best * 1e3, macs / best * 1e-9, best / macs * 1e9, 100 * decode / best, 100 * pack / best, 100 * open);
-		if (json) std::fprintf(json, "{\"bench\":\"batch\",\"type\":\"%s\",\"real\":\"%s\",\"form\":\"%s\",\"shape\":\"%s\",\"ns_per_mac\":%.6g,\"open\":%.6g}\n", type, sizeof(Real) == 4 ? "float" : "double", stream ? "blocks" : "packed", s.name, best / macs * 1e9, open);
+		if (json) std::fprintf(json, "{\"bench\":\"batch\",\"type\":\"%s\",\"real\":\"%s\",\"form\":\"%s\",\"shape\":\"%s\",\"ns_per_mac\":%.6g,\"cycles_per_mac\":%.6g,\"open\":%.6g}\n", type, sizeof(Real) == 4 ? "float" : "double", stream ? "blocks" : "packed", s.name, best / macs * 1e9, cycles / macs, open);
 	}
 }
 // the same shapes with sums in floats: a few results differ
